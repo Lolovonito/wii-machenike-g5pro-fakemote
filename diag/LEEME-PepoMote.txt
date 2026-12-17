@@ -1,0 +1,21 @@
+d2x PepoMote — 3.1-PepoMote-1
+
+Copia el contenido de sd/ a la raíz de la tarjeta SD. La aplicación está en
+apps/d2x-pepomote/ y puede abrirse desde Homebrew Channel o su acceso del menú Wii.
+Conserva juntos boot.dol, meta.xml, ciosmaps.xml y la carpeta d2x-v11-beta3.
+
+Empareja primero el teléfono con PepoMote Emparejador. Después abre d2x PepoMote.
+El instalador mantiene sus menús de selección de versión, base y ranura.
+
+Esta es una compilación mantenida del código original 3.1 de dragbe. Se añade
+únicamente la respuesta Bluetooth con claves ya guardadas. Sus archivos C de
+instalación y sus 22 recursos integrados se conservan; los siete módulos y el
+mapa externo de d2x-v11-beta3 son exactamente los publicados por wiidev.
+No se presenta como reproducción binaria de d2x installer 3.1-mod.
+
+Verificación: 1011 comprobaciones sobre el código PowerPC enlazado y su imagen
+DOL, comparación completa con la misma compilación sin el gancho Bluetooth,
+87 archivos fuente/datos y 10 recursos oficiales preservados. No se ha instalado
+ningún IOS ni probado esta compilación en una Wii física durante esta validación.
+
+Las huellas de todos los archivos están en D2X-PEPOMOTE.json.

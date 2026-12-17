@@ -1,0 +1,13 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes'?>
+<app version="1">
+	<name>&gt;&gt;&gt; d2x FAKEMOTE G5Pro &lt;&lt;&lt;</name>
+	<coder>dragbe / xerpi / ada</coder>
+	<short_description>Instala cIOS d2x + FAKEMOTE (G5 Pro)</short_description>
+	<long_description>d2x cIOS installer parcheado con FAKEMOTE.app para Machenike G5 Pro (XInput 2345:e02f y HID 2345:e02e) en Base IOS 58 y 57.</long_description>
+	<arguments>
+		<arg>--remove-cache</arg>
+	</arguments>
+	<no_ios_reload/>
+	<version>3.1-G5Pro</version>
+	<release_date>20261216180000</release_date>
+</app>

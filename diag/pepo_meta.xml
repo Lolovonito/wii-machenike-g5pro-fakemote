@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<app version="1">
+  <name>d2x PepoMote</name>
+  <coder>dragbe; compatibilidad Bluetooth: PepoMote</coder>
+  <version>3.1-PepoMote-1</version>
+  <release_date>20261024000000</release_date>
+  <short_description>Instalador d2x compatible con PepoMote</short_description>
+  <long_description>Versión PepoMote basada en d2x cIOS installer 3.1 de dragbe. Admite controles PepoMote previamente emparejados. Los módulos y mapas oficiales de d2x-v11-beta3 se conservan. Elige versión, base y ranura en el instalador.</long_description>
+  <arguments><arg>--remove-cache</arg></arguments>
+  <no_ios_reload/>
+</app>

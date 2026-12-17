@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<app version="1">
+  <name>Wii Debug Server</name>
+  <coder>ada</coder>
+  <version>0.6.0</version>
+  <release_date>202612170000</release_date>
+  <short_description>Remote debug &amp; USB gamepad diagnostics</short_description>
+  <long_description>TCP server for remote inspection, SD/USB/NAND file access, memory reads and raw USB/HID gamepad diagnostics over Wi-Fi/LAN.</long_description>
+  <ahb_access/>
+</app>

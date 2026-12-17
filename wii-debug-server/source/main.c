@@ -1,0 +1,1114 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <malloc.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <errno.h>
+
+#include <gccore.h>
+#include <wiiuse/wpad.h>
+#include <fat.h>
+#include <network.h>
+#include <poll.h>
+#include <ogc/isfs.h>
+#include <ogc/system.h>
+#include <ogc/es.h>
+#include <ogc/ios.h>
+#include <ogc/wiilaunch.h>
+#include <ogc/usb.h>
+
+#define SERVER_PORT    7331
+#define NET_CHUNK      4096
+#define FILE_BUF_SIZE  32768
+#define IO_TIMEOUT_MS  15000
+#define POLL_SLICE_MS  200
+#define MAX_LINE       512
+
+static void *xfb = NULL;
+static GXRModeObj *rmode = NULL;
+static volatile int g_exit_requested = 0;
+
+typedef struct {
+    s32 sock;
+    uint8_t rx_buf[NET_CHUNK];
+    size_t rx_pos;
+    size_t rx_len;
+    uint8_t tx_buf[NET_CHUNK];
+    size_t tx_len;
+} conn_t;
+
+static void check_home_button(void) {
+    WPAD_ScanPads();
+    PAD_ScanPads();
+    for (int i = 0; i < 4; i++) {
+        if ((WPAD_ButtonsDown(i) & WPAD_BUTTON_HOME) ||
+            (PAD_ButtonsDown(i) & PAD_BUTTON_START)) {
+            g_exit_requested = 1;
+            break;
+        }
+    }
+}
+
+static void init_video(void) {
+    VIDEO_Init();
+    rmode = VIDEO_GetPreferredMode(NULL);
+    xfb = MEM_K0_TO_K1(SYS_AllocateFramebuffer(rmode));
+    console_init(xfb, 20, 20, rmode->fbWidth, rmode->xfbHeight,
+                 rmode->fbWidth * VI_DISPLAY_PIX_SZ);
+    VIDEO_Configure(rmode);
+    VIDEO_SetNextFramebuffer(xfb);
+    VIDEO_SetBlack(FALSE);
+    VIDEO_Flush();
+    VIDEO_WaitVSync();
+    if (rmode->viTVMode & VI_NON_INTERLACE) VIDEO_WaitVSync();
+}
+
+static int poll_wait(s32 sock, u32 events, int timeout_ms) {
+    int elapsed = 0;
+    while (elapsed < timeout_ms) {
+        check_home_button();
+        if (g_exit_requested) return -1;
+
+        struct pollsd pfd;
+        pfd.socket = sock;
+        pfd.events = events;
+        pfd.revents = 0;
+        int slice = timeout_ms - elapsed;
+        if (slice > POLL_SLICE_MS) slice = POLL_SLICE_MS;
+
+        s32 r = net_poll(&pfd, 1, slice);
+        if (r < 0) return -1;
+        if (r > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                if ((events & POLLIN) && (pfd.revents & POLLIN)) return 1;
+                return -1;
+            }
+            if (pfd.revents & events) return 1;
+        }
+        elapsed += slice;
+    }
+    return 0; /* timeout */
+}
+
+static int sock_send_raw(s32 sock, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        int pr = poll_wait(sock, POLLOUT, IO_TIMEOUT_MS);
+        if (pr <= 0) return -1;
+        size_t chunk = len - sent;
+        if (chunk > NET_CHUNK) chunk = NET_CHUNK;
+        s32 n = net_send(sock, p + sent, chunk, 0);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int conn_flush(conn_t *c) {
+    if (c->tx_len == 0) return 0;
+    int r = sock_send_raw(c->sock, c->tx_buf, c->tx_len);
+    c->tx_len = 0;
+    return r;
+}
+
+static int conn_write(conn_t *c, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        if (c->tx_len == 0 && len >= NET_CHUNK) {
+            size_t chunk = (len > NET_CHUNK) ? NET_CHUNK : len;
+            if (sock_send_raw(c->sock, p, chunk) < 0) return -1;
+            p += chunk;
+            len -= chunk;
+            continue;
+        }
+        size_t space = sizeof(c->tx_buf) - c->tx_len;
+        size_t take = (len < space) ? len : space;
+        memcpy(c->tx_buf + c->tx_len, p, take);
+        c->tx_len += take;
+        p += take;
+        len -= take;
+        if (c->tx_len == sizeof(c->tx_buf)) {
+            if (conn_flush(c) < 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static int conn_fmt(conn_t *c, const char *fmt, ...) {
+    char tmp[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0) return -1;
+    if ((size_t)n >= sizeof(tmp)) n = sizeof(tmp) - 1;
+    return conn_write(c, tmp, (size_t)n);
+}
+
+static int conn_reply(conn_t *c, const char *fmt, ...) {
+    char tmp[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0) return -1;
+    if ((size_t)n >= sizeof(tmp)) n = sizeof(tmp) - 1;
+    if (conn_write(c, tmp, (size_t)n) < 0) return -1;
+    return conn_flush(c);
+}
+
+static int conn_refill(conn_t *c, int timeout_ms) {
+    int pr = poll_wait(c->sock, POLLIN, timeout_ms);
+    if (pr <= 0) return -1;
+    s32 n = net_recv(c->sock, c->rx_buf, sizeof(c->rx_buf), 0);
+    if (n <= 0) return -1;
+    c->rx_pos = 0;
+    c->rx_len = (size_t)n;
+    return 0;
+}
+
+static int conn_read_line(conn_t *c, char *out, size_t max_len, int timeout_ms) {
+    size_t i = 0;
+    while (i + 1 < max_len) {
+        if (c->rx_pos >= c->rx_len) {
+            if (conn_refill(c, timeout_ms) < 0) return -1;
+        }
+        char ch = (char)c->rx_buf[c->rx_pos++];
+        if (ch == '\n') break;
+        if (ch != '\r') out[i++] = ch;
+    }
+    out[i] = '\0';
+    return (int)i;
+}
+
+static int conn_read_exact(conn_t *c, void *dst, size_t len) {
+    uint8_t *p = (uint8_t *)dst;
+    size_t got = 0;
+    if (c->rx_pos < c->rx_len) {
+        size_t avail = c->rx_len - c->rx_pos;
+        size_t take = (len < avail) ? len : avail;
+        memcpy(p, c->rx_buf + c->rx_pos, take);
+        c->rx_pos += take;
+        got += take;
+    }
+    while (got < len) {
+        int pr = poll_wait(c->sock, POLLIN, IO_TIMEOUT_MS);
+        if (pr <= 0) return -1;
+        size_t chunk = len - got;
+        if (chunk > NET_CHUNK) chunk = NET_CHUNK;
+        s32 n = net_recv(c->sock, p + got, chunk, 0);
+        if (n <= 0) return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static void tune_server_socket(s32 sock) {
+    int one = 1;
+    net_setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+}
+
+static void tune_client_socket(s32 sock) {
+    int one = 1;
+    net_setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+static int is_valid_addr(uint32_t addr, uint32_t len) {
+    if (len == 0 || addr + len < addr) return 0;
+    uint32_t end = addr + len;
+    if ((addr >= 0x80000000 && end <= 0x81800000) ||
+        (addr >= 0xC0000000 && end <= 0xC1800000)) return 1;
+    if ((addr >= 0x90000000 && end <= 0x94000000) ||
+        (addr >= 0xD0000000 && end <= 0xD4000000)) return 1;
+    if (addr >= 0xcd000000 && end <= 0xce000000) return 1;
+    return 0;
+}
+
+static void handle_info(conn_t *c) {
+    uint32_t ahbprot = (*(volatile uint32_t *)0xcd800064);
+    s32 ios_ver = IOS_GetVersion();
+    s32 ios_rev = IOS_GetRevision();
+    uint32_t mem1_free = SYS_GetArena1Size();
+    uint32_t mem2_free = SYS_GetArena2Size();
+    conn_reply(c, "OK IOS=%d(rev%d) AHBPROT=0x%08x MEM1_FREE=%u MEM2_FREE=%u\n",
+               ios_ver, ios_rev, ahbprot, mem1_free, mem2_free);
+}
+
+static void handle_ls(conn_t *c, const char *path) {
+    DIR *d = opendir(path);
+    if (!d) {
+        conn_reply(c, "ERR opendir(%s): %d\n", path, errno);
+        return;
+    }
+    conn_fmt(c, "OK\n");
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        char full[768];
+        struct stat st;
+        snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
+        if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+            conn_fmt(c, "D %llu %s\n", (unsigned long long)st.st_size, ent->d_name);
+        } else if (stat(full, &st) == 0) {
+            conn_fmt(c, "F %llu %s\n", (unsigned long long)st.st_size, ent->d_name);
+        } else {
+            conn_fmt(c, "? 0 %s\n", ent->d_name);
+        }
+    }
+    closedir(d);
+    conn_reply(c, "END\n");
+}
+
+static void handle_get(conn_t *c, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        conn_reply(c, "ERR fopen(%s): %d\n", path, errno);
+        return;
+    }
+    char *fbuf = (char *)malloc(FILE_BUF_SIZE);
+    if (fbuf) setvbuf(f, fbuf, _IOFBF, FILE_BUF_SIZE);
+
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) {
+        fclose(f);
+        free(fbuf);
+        conn_reply(c, "ERR ftell\n");
+        return;
+    }
+    if (conn_reply(c, "OK %ld\n", sz) < 0) {
+        fclose(f);
+        free(fbuf);
+        return;
+    }
+    uint8_t buf[NET_CHUNK];
+    long rem = sz;
+    while (rem > 0) {
+        size_t chunk = (rem > NET_CHUNK) ? NET_CHUNK : (size_t)rem;
+        size_t r = fread(buf, 1, chunk, f);
+        if (r == 0) break;
+        if (sock_send_raw(c->sock, buf, r) < 0) break;
+        rem -= (long)r;
+    }
+    fclose(f);
+    free(fbuf);
+}
+
+static void handle_put(conn_t *c, const char *path, long sz) {
+    if (sz < 0 || sz > 128 * 1024 * 1024) {
+        conn_reply(c, "ERR invalid size\n");
+        return;
+    }
+    char tmp_path[600];
+    int use_tmp = (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path) < (int)sizeof(tmp_path));
+    const char *target = use_tmp ? tmp_path : path;
+
+    FILE *f = fopen(target, "wb");
+    if (!f) {
+        conn_reply(c, "ERR fopen(%s): %d\n", target, errno);
+        return;
+    }
+    char *fbuf = (char *)malloc(FILE_BUF_SIZE);
+    if (fbuf) setvbuf(f, fbuf, _IOFBF, FILE_BUF_SIZE);
+
+    if (conn_reply(c, "READY\n") < 0) {
+        fclose(f);
+        free(fbuf);
+        if (use_tmp) unlink(tmp_path);
+        return;
+    }
+
+    uint8_t buf[NET_CHUNK];
+    long rem = sz;
+    int ok = 1;
+    while (rem > 0) {
+        size_t chunk = (rem > NET_CHUNK) ? NET_CHUNK : (size_t)rem;
+        if (conn_read_exact(c, buf, chunk) < 0) {
+            ok = 0;
+            break;
+        }
+        if (fwrite(buf, 1, chunk, f) != chunk) {
+            ok = 0;
+            break;
+        }
+        rem -= (long)chunk;
+    }
+    if (fflush(f) != 0) ok = 0;
+    fclose(f);
+    free(fbuf);
+
+    if (ok && use_tmp) {
+        unlink(path);
+        if (rename(tmp_path, path) != 0) {
+            unlink(tmp_path);
+            conn_reply(c, "ERR rename: %d\n", errno);
+            return;
+        }
+    } else if (!ok && use_tmp) {
+        unlink(tmp_path);
+    }
+
+    conn_reply(c, ok ? "OK\n" : "ERR write failed\n");
+}
+
+static void handle_nand_ls(conn_t *c, const char *path) {
+    u32 count = 0;
+    s32 ret = ISFS_ReadDir(path, NULL, &count);
+    if (ret < 0) {
+        conn_reply(c, "ERR ISFS_ReadDir(%s): %d\n", path, ret);
+        return;
+    }
+    if (count == 0) {
+        conn_reply(c, "OK\nEND\n");
+        return;
+    }
+    char *names = (char *)memalign(32, count * 13);
+    if (!names) {
+        conn_reply(c, "ERR oom\n");
+        return;
+    }
+    ret = ISFS_ReadDir(path, names, &count);
+    if (ret < 0) {
+        free(names);
+        conn_reply(c, "ERR ISFS_ReadDir(%s): %d\n", path, ret);
+        return;
+    }
+    conn_fmt(c, "OK\n");
+    char *p = names;
+    for (u32 i = 0; i < count; i++) {
+        conn_fmt(c, "N 0 %s\n", p);
+        p += strlen(p) + 1;
+    }
+    free(names);
+    conn_reply(c, "END\n");
+}
+
+static void handle_nand_get(conn_t *c, const char *path) {
+    s32 fd = ISFS_Open(path, ISFS_OPEN_READ);
+    if (fd < 0) {
+        conn_reply(c, "ERR ISFS_Open(%s): %d\n", path, fd);
+        return;
+    }
+    fstats st ATTRIBUTE_ALIGN(32);
+    if (ISFS_GetFileStats(fd, &st) < 0) {
+        ISFS_Close(fd);
+        conn_reply(c, "ERR ISFS_GetFileStats\n");
+        return;
+    }
+    if (conn_reply(c, "OK %u\n", st.file_length) < 0) {
+        ISFS_Close(fd);
+        return;
+    }
+    uint8_t *buf = (uint8_t *)memalign(32, NET_CHUNK);
+    if (!buf) {
+        ISFS_Close(fd);
+        return;
+    }
+    u32 rem = st.file_length;
+    while (rem > 0) {
+        u32 chunk = (rem > NET_CHUNK) ? NET_CHUNK : rem;
+        s32 r = ISFS_Read(fd, buf, chunk);
+        if (r <= 0) break;
+        if (sock_send_raw(c->sock, buf, (size_t)r) < 0) break;
+        rem -= (u32)r;
+    }
+    free(buf);
+    ISFS_Close(fd);
+}
+
+static void handle_mem_read(conn_t *c, uint32_t addr, uint32_t len) {
+    if (len == 0 || len > 65536 || !is_valid_addr(addr, len)) {
+        conn_reply(c, "ERR invalid address or length (1..65536)\n");
+        return;
+    }
+    if (conn_reply(c, "OK %u\n", len) < 0) return;
+    sock_send_raw(c->sock, (const void *)(uintptr_t)addr, len);
+}
+
+static void handle_mem_write(conn_t *c, uint32_t addr, uint32_t len) {
+    if (len == 0 || len > 65536 || !is_valid_addr(addr, len)) {
+        conn_reply(c, "ERR invalid address or length (1..65536)\n");
+        return;
+    }
+    if (conn_reply(c, "READY\n") < 0) return;
+    void *dst = (void *)(uintptr_t)addr;
+    if (conn_read_exact(c, dst, len) < 0) {
+        conn_reply(c, "ERR recv failed\n");
+        return;
+    }
+    DCFlushRange(dst, len);
+    conn_reply(c, "OK\n");
+}
+
+static void handle_poke32(conn_t *c, uint32_t addr, uint32_t val) {
+    if ((addr & 3) != 0 || !is_valid_addr(addr, 4)) {
+        conn_reply(c, "ERR unaligned or invalid address\n");
+        return;
+    }
+    *(volatile uint32_t *)(uintptr_t)addr = val;
+    DCFlushRange((void *)(uintptr_t)addr, 4);
+    conn_reply(c, "OK\n");
+}
+
+static void dump_usb_class(conn_t *c, const char *tag, u8 iface_class) {
+    usb_device_entry *devs = (usb_device_entry *)memalign(32, 32 * sizeof(usb_device_entry));
+    if (!devs) return;
+    u8 cnt = 0;
+    s32 ret = USB_GetDeviceList(devs, 32, iface_class, &cnt);
+    conn_fmt(c, "%s ret=%d count=%u\n", tag, ret, cnt);
+    if (ret >= 0) {
+        for (u8 i = 0; i < cnt; i++) {
+            conn_fmt(c, "  [%u] dev_id=0x%08x vid=%04x pid=%04x\n",
+                     i, (unsigned)devs[i].device_id, devs[i].vid, devs[i].pid);
+            s32 fd = -1;
+            if (USB_OpenDevice(devs[i].device_id, devs[i].vid, devs[i].pid, &fd) == 0) {
+                usb_devdesc udd;
+                memset(&udd, 0, sizeof(udd));
+                if (USB_GetDescriptors(fd, &udd) == 0) {
+                    conn_fmt(c, "      cls=%02x sub=%02x prot=%02x cfgs=%u\n",
+                             udd.bDeviceClass, udd.bDeviceSubClass, udd.bDeviceProtocol,
+                             udd.bNumConfigurations);
+                    for (u8 ci = 0; ci < udd.bNumConfigurations; ci++) {
+                        usb_configurationdesc *cfg = &udd.configurations[ci];
+                        for (u8 ii = 0; ii < cfg->bNumInterfaces; ii++) {
+                            usb_interfacedesc *ifc = &cfg->interfaces[ii];
+                            conn_fmt(c, "      if#%u cls=%02x sub=%02x prot=%02x eps=%u\n",
+                                     ifc->bInterfaceNumber, ifc->bInterfaceClass,
+                                     ifc->bInterfaceSubClass, ifc->bInterfaceProtocol,
+                                     ifc->bNumEndpoints);
+                            for (u8 ei = 0; ei < ifc->bNumEndpoints; ei++) {
+                                usb_endpointdesc *ep = &ifc->endpoints[ei];
+                                conn_fmt(c, "        ep=0x%02x attr=0x%02x maxps=%u ivl=%u\n",
+                                         ep->bEndpointAddress, ep->bmAttributes,
+                                         ep->wMaxPacketSize, ep->bInterval);
+                            }
+                        }
+                    }
+                    USB_FreeDescriptors(&udd);
+                }
+                USB_CloseDevice(&fd);
+            }
+        }
+    }
+    free(devs);
+}
+
+static void handle_usb_scan(conn_t *c) {
+    static int usb_inited = 0;
+    if (!usb_inited) {
+        s32 r = USB_Initialize();
+        if (r < 0) {
+            conn_reply(c, "ERR USB_Initialize: %d\n", r);
+            return;
+        }
+        usb_inited = 1;
+    }
+    conn_fmt(c, "OK\n");
+    dump_usb_class(c, "HID", USB_CLASS_HID);
+    dump_usb_class(c, "VEN", 0);
+    conn_reply(c, "END\n");
+}
+
+/* ============ USB diagnostics: HID report descriptors + raw interrupt I/O ============ */
+
+static void hex_dump(conn_t *c, const u8 *buf, u32 len) {
+    for (u32 i = 0; i < len; i++) {
+        conn_fmt(c, "%02x", buf[i]);
+        if ((i + 1) % 32 == 0)
+            conn_fmt(c, "\n");
+        else if ((i + 1) % 4 == 0)
+            conn_fmt(c, " ");
+    }
+    if (len % 32)
+        conn_fmt(c, "\n");
+}
+
+static int parse_hex_bytes(const char *s, u8 *out, int max_len) {
+    int n = 0;
+    while (*s && n < max_len) {
+        while (*s == ' ' || *s == '\t' || *s == ',') s++;
+        if (!*s) break;
+        if (!s[1]) return -1;
+        char hb = s[0], lb = s[1];
+        int hi = (hb >= '0' && hb <= '9') ? hb - '0' : (hb >= 'a' && hb <= 'f') ? hb - 'a' + 10
+                                                  : (hb >= 'A' && hb <= 'F') ? hb - 'A' + 10 : -1;
+        int lo = (lb >= '0' && lb <= '9') ? lb - '0' : (lb >= 'a' && lb <= 'f') ? lb - 'a' + 10
+                                                  : (lb >= 'A' && lb <= 'F') ? lb - 'A' + 10 : -1;
+        if (hi < 0 || lo < 0) return -1;
+        out[n++] = (u8)((hi << 4) | lo);
+        s += 2;
+    }
+    return n;
+}
+
+static void dump_report_desc(conn_t *c, s32 fd, u8 iface) {
+    s32 sz = USB_GetReportDescriptorSize(fd, iface);
+    conn_fmt(c, "  if#%u report_desc_size=%d\n", iface, sz);
+    if (sz > 0 && sz < 4096) {
+        u8 *buf = (u8 *)memalign(32, sz);
+        if (buf && USB_GetReportDescriptor(fd, iface, buf, sz) >= 0) {
+            hex_dump(c, buf, sz);
+        }
+        if (buf) free(buf);
+    }
+}
+
+static void handle_hid_desc(conn_t *c) {
+    static int usb_inited = 0;
+    if (!usb_inited) {
+        USB_Initialize();
+        usb_inited = 1;
+    }
+    usb_device_entry *devs = (usb_device_entry *)memalign(32, 32 * sizeof(usb_device_entry));
+    if (!devs) {
+        conn_reply(c, "ERR oom\n");
+        return;
+    }
+    u8 cnt = 0;
+    s32 ret = USB_GetDeviceList(devs, 32, USB_CLASS_HID, &cnt);
+    conn_fmt(c, "OK ret=%d count=%u\n", ret, cnt);
+    for (u8 i = 0; i < cnt; i++) {
+        conn_fmt(c, "[%u] dev_id=0x%08x vid=%04x pid=%04x\n", i,
+                 (unsigned)devs[i].device_id, devs[i].vid, devs[i].pid);
+        s32 fd = -1;
+        if (USB_OpenDevice(devs[i].device_id, devs[i].vid, devs[i].pid, &fd) == 0) {
+            usb_devdesc udd;
+            memset(&udd, 0, sizeof(udd));
+            if (USB_GetDescriptors(fd, &udd) == 0) {
+                for (u8 ci = 0; ci < udd.bNumConfigurations; ci++) {
+                    usb_configurationdesc *cfg = &udd.configurations[ci];
+                    for (u8 ii = 0; ii < cfg->bNumInterfaces; ii++) {
+                        usb_interfacedesc *ifc = &cfg->interfaces[ii];
+                        conn_fmt(c, "  if#%u cls=%02x sub=%02x prot=%02x\n",
+                                 ifc->bInterfaceNumber, ifc->bInterfaceClass,
+                                 ifc->bInterfaceSubClass, ifc->bInterfaceProtocol);
+                        if (ifc->bInterfaceClass == USB_CLASS_HID)
+                            dump_report_desc(c, fd, ifc->bInterfaceNumber);
+                    }
+                }
+                USB_FreeDescriptors(&udd);
+            }
+            USB_CloseDevice(&fd);
+        }
+    }
+    free(devs);
+    conn_reply(c, "END\n");
+}
+
+static s32 find_open_by_ifclass(u8 want_class, u16 vid, u16 pid) {
+    usb_device_entry *devs = (usb_device_entry *)memalign(32, 32 * sizeof(usb_device_entry));
+    if (!devs) return -1;
+    u8 cnt = 0;
+    USB_GetDeviceList(devs, 32, 0, &cnt);
+    s32 found = -1;
+    for (u8 i = 0; i < cnt; i++) {
+        if (devs[i].vid != vid || devs[i].pid != pid) continue;
+        s32 fd = -1;
+        if (USB_OpenDevice(devs[i].device_id, devs[i].vid, devs[i].pid, &fd) != 0) continue;
+        usb_devdesc udd;
+        memset(&udd, 0, sizeof(udd));
+        u8 icls = 0;
+        if (USB_GetDescriptors(fd, &udd) == 0) {
+            icls = udd.bDeviceClass;
+            if (udd.bNumConfigurations && udd.configurations[0].bNumInterfaces)
+                icls = udd.configurations[0].interfaces[0].bInterfaceClass;
+            USB_FreeDescriptors(&udd);
+        }
+        if (icls == want_class) {
+            found = fd;
+            break;
+        }
+        USB_CloseDevice(&fd);
+    }
+    free(devs);
+    return found;
+}
+
+static u8 s_usb_read_buf[256] ATTRIBUTE_ALIGN(32);
+static volatile s32 g_usb_read_ret = -9999;
+static s32 usb_read_cb(s32 result, void *userdata) {
+    (void)userdata;
+    g_usb_read_ret = result;
+    return result;
+}
+
+static void handle_usb_read(conn_t *c, const char *args) {
+    unsigned cls, vid, pid, ep;
+    int len, count;
+    if (sscanf(args, "%x %x %x %x %d %d", &cls, &vid, &pid, &ep, &len, &count) != 6) {
+        conn_reply(c, "ERR usage: USB_READ <class> <vid> <pid> <ep> <len> <count>\n");
+        return;
+    }
+    static int usb_inited = 0;
+    if (!usb_inited) {
+        USB_Initialize();
+        usb_inited = 1;
+    }
+    s32 fd = find_open_by_ifclass((u8)cls, (u16)vid, (u16)pid);
+    if (fd < 0) {
+        conn_reply(c, "ERR device not found (class=%02x vid=%04x pid=%04x)\n", cls, vid, pid);
+        return;
+    }
+    u8 *buf = (u8 *)memalign(32, len);
+    if (!buf) {
+        conn_reply(c, "ERR oom\n");
+        return;
+    }
+    conn_fmt(c, "OK fd=%d class=%02x vid=%04x pid=%04x ep=0x%02x len=%d count=%d\n",
+             fd, cls, vid, pid, ep, len, count);
+    for (int i = 0; i < count; i++) {
+        g_usb_read_ret = -9999;
+        s32 r = USB_ReadIntrMsgAsync(fd, (u8)ep, (u16)len, buf, usb_read_cb, NULL);
+        if (r < 0) {
+            conn_fmt(c, "  [%d] async_err=%d\n", i, r);
+            break;
+        }
+        int waited = 0;
+        while (g_usb_read_ret == -9999 && waited < 3000) {
+            usleep(16000);
+            waited += 16;
+        }
+        if (g_usb_read_ret == -9999) {
+            conn_fmt(c, "  [%d] timeout\n", i);
+            break;
+        }
+        conn_fmt(c, "  [%d] ret=%d data=", i, g_usb_read_ret);
+        hex_dump(c, buf, (u32)len);
+    }
+    free(buf);
+    USB_CloseDevice(&fd);
+    conn_reply(c, "END\n");
+}
+
+static void handle_usb_read_id(conn_t *c, const char *args) {
+    unsigned vid, pid, ep, dev_id = 0;
+    int len, count;
+    if (sscanf(args, "%x %x %x %d %d", &vid, &pid, &ep, &len, &count) == 5) {
+        dev_id = 0;
+    } else if (sscanf(args, "%x %x %d %d", &dev_id, &ep, &len, &count) == 4) {
+        vid = pid = 0;
+    } else {
+        conn_reply(c, "ERR usage: USB_READ_ID <vid> <pid> <ep> <len> <count> | <dev_id> <ep> <len> <count>\n");
+        return;
+    }
+    static int usb_inited = 0;
+    if (!usb_inited) {
+        USB_Initialize();
+        usb_inited = 1;
+    }
+    s32 fd = -1;
+    if (dev_id != 0) {
+        usb_device_entry *devs = (usb_device_entry *)memalign(32, 32 * sizeof(usb_device_entry));
+        if (!devs) {
+            conn_reply(c, "ERR oom\n");
+            return;
+        }
+        u8 cnt = 0;
+        USB_GetDeviceList(devs, 32, 0, &cnt);
+        for (u8 i = 0; i < cnt; i++) {
+            if ((u32)devs[i].device_id != dev_id) continue;
+            vid = devs[i].vid;
+            pid = devs[i].pid;
+            if (USB_OpenDevice(devs[i].device_id, vid, pid, &fd) == 0) break;
+        }
+        free(devs);
+    } else {
+        fd = find_open_by_ifclass(0xff, (u16)vid, (u16)pid);
+    }
+    if (fd < 0) {
+        conn_reply(c, "ERR device not found (dev_id=%08x vid=%04x pid=%04x)\n",
+                   dev_id, vid, pid);
+        return;
+    }
+    u8 *buf = (u8 *)memalign(32, len);
+    if (!buf) {
+        conn_reply(c, "ERR oom\n");
+        return;
+    }
+    conn_fmt(c, "OK fd=%d dev_id=%08x vid=%04x pid=%04x ep=0x%02x len=%d count=%d\n",
+             fd, dev_id, vid, pid, ep, len, count);
+    for (int i = 0; i < count; i++) {
+        g_usb_read_ret = -9999;
+        s32 r = USB_ReadIntrMsgAsync(fd, (u8)ep, (u16)len, buf, usb_read_cb, NULL);
+        if (r < 0) {
+            conn_fmt(c, "  [%d] async_err=%d\n", i, r);
+            break;
+        }
+        int waited = 0;
+        while (g_usb_read_ret == -9999 && waited < 3000) {
+            usleep(16000);
+            waited += 16;
+        }
+        if (g_usb_read_ret == -9999) {
+            conn_fmt(c, "  [%d] timeout\n", i);
+            break;
+        }
+        conn_fmt(c, "  [%d] ret=%d data=", i, g_usb_read_ret);
+        hex_dump(c, buf, (u32)g_usb_read_ret);
+    }
+    free(buf);
+    USB_CloseDevice(&fd);
+    conn_reply(c, "END\n");
+}
+
+static void handle_usb_read_all(conn_t *c, const char *args) {
+    unsigned vid, pid, ep;
+    int len, count;
+    if (sscanf(args, "%x %x %x %d %d", &vid, &pid, &ep, &len, &count) != 5) {
+        conn_reply(c, "ERR usage: USB_READ_ALL <vid> <pid> <ep> <len> <count>\n");
+        return;
+    }
+    static int usb_inited = 0;
+    if (!usb_inited) {
+        USB_Initialize();
+        usb_inited = 1;
+    }
+    usb_device_entry *devs = (usb_device_entry *)memalign(32, 32 * sizeof(usb_device_entry));
+    if (!devs) {
+        conn_reply(c, "ERR oom\n");
+        return;
+    }
+    u8 cnt = 0;
+    USB_GetDeviceList(devs, 32, 0, &cnt);
+    conn_fmt(c, "OK enumerated=%u vid=%04x pid=%04x ep=0x%02x\n", cnt, vid, pid, ep);
+    for (u8 i = 0; i < cnt; i++) {
+        if (devs[i].vid != vid || devs[i].pid != pid) continue;
+        s32 fd = -1;
+        if (USB_OpenDevice(devs[i].device_id, vid, pid, &fd) != 0) continue;
+        conn_fmt(c, "  dev_id=%08x fd=%d\n", (unsigned)devs[i].device_id, fd);
+        for (int j = 0; j < count; j++) {
+            g_usb_read_ret = -9999;
+            s32 r = USB_ReadIntrMsgAsync(fd, (u8)ep, (u16)len, s_usb_read_buf, usb_read_cb, NULL);
+            if (r < 0) {
+                conn_fmt(c, "    [%d] async_err=%d\n", j, r);
+                break;
+            }
+            int waited = 0;
+            while (g_usb_read_ret == -9999 && waited < 2000) {
+                usleep(16000);
+                waited += 16;
+            }
+            if (g_usb_read_ret == -9999) {
+                conn_fmt(c, "    [%d] timeout\n", j);
+                break;
+            }
+            conn_fmt(c, "    [%d] ret=%d data=", j, g_usb_read_ret);
+            hex_dump(c, s_usb_read_buf, (u32)g_usb_read_ret);
+        }
+        USB_CloseDevice(&fd);
+    }
+    free(devs);
+    conn_reply(c, "END\n");
+}
+
+static void handle_usb_write(conn_t *c, const char *args) {
+    unsigned cls, vid, pid, ep;
+    char hex[512];
+    if (sscanf(args, "%x %x %x %x %511s", &cls, &vid, &pid, &ep, hex) != 5) {
+        conn_reply(c, "ERR usage: USB_WRITE <class> <vid> <pid> <ep> <hexbytes>\n");
+        return;
+    }
+    static int usb_inited = 0;
+    if (!usb_inited) {
+        USB_Initialize();
+        usb_inited = 1;
+    }
+    s32 fd = find_open_by_ifclass((u8)cls, (u16)vid, (u16)pid);
+    if (fd < 0) {
+        conn_reply(c, "ERR device not found (class=%02x vid=%04x pid=%04x)\n", cls, vid, pid);
+        return;
+    }
+    u8 buf[256];
+    int n = parse_hex_bytes(hex, buf, sizeof(buf));
+    if (n <= 0) {
+        conn_reply(c, "ERR bad hex\n");
+        return;
+    }
+    s32 r = USB_WriteIntrMsg(fd, (u8)ep, (u16)n, buf);
+    conn_reply(c, "OK fd=%d ep=0x%02x len=%d ret=%d\n", fd, ep, n, r);
+    USB_CloseDevice(&fd);
+}
+
+static void handle_wpad_status(conn_t *c)
+{
+    WPAD_ScanPads();
+    conn_fmt(c, "OK\n");
+    for (int i = 0; i < 4; i++) {
+        u32 held = WPAD_ButtonsHeld(i);
+        u32 down = WPAD_ButtonsDown(i);
+        conn_fmt(c, "  [%d] held=%08x down=%08x\n", i, held, down);
+    }
+    conn_reply(c, "END\n");
+}
+
+static void handle_tmd(conn_t *c, u64 tid) {
+    u32 sz = 0;
+    s32 ret = ES_GetStoredTMDSize(tid, &sz);
+    if (ret < 0 || sz == 0 || sz > 65536) {
+        conn_reply(c, "ERR ES_GetStoredTMDSize(%016llx): %d\n", (unsigned long long)tid, ret);
+        return;
+    }
+    signed_blob *s_tmd = (signed_blob *)memalign(32, sz);
+    if (!s_tmd) {
+        conn_reply(c, "ERR oom\n");
+        return;
+    }
+    ret = ES_GetStoredTMD(tid, s_tmd, sz);
+    if (ret < 0) {
+        free(s_tmd);
+        conn_reply(c, "ERR ES_GetStoredTMD: %d\n", ret);
+        return;
+    }
+    tmd *p = (tmd *)SIGNATURE_PAYLOAD(s_tmd);
+    conn_fmt(c, "OK tid=%016llx ver=%u num_contents=%u boot_idx=%u\n",
+             (unsigned long long)p->title_id, p->title_version, p->num_contents, p->boot_index);
+    for (u16 i = 0; i < p->num_contents; i++) {
+        conn_fmt(c, "  [%u] cid=0x%08x idx=%u size=%llu\n",
+                 i, p->contents[i].cid, p->contents[i].index,
+                 (unsigned long long)p->contents[i].size);
+    }
+    free(s_tmd);
+    conn_reply(c, "END\n");
+}
+
+static void handle_titles(conn_t *c) {
+    u32 cnt = 0;
+    s32 ret = ES_GetNumTitles(&cnt);
+    if (ret < 0) {
+        conn_reply(c, "ERR ES_GetNumTitles: %d\n", ret);
+        return;
+    }
+    u64 *titles = (u64 *)memalign(32, cnt * sizeof(u64));
+    if (!titles) {
+        conn_reply(c, "ERR oom\n");
+        return;
+    }
+    ret = ES_GetTitles(titles, cnt);
+    if (ret < 0) {
+        free(titles);
+        conn_reply(c, "ERR ES_GetTitles: %d\n", ret);
+        return;
+    }
+    conn_fmt(c, "OK %u\n", cnt);
+    for (u32 i = 0; i < cnt; i++) {
+        conn_fmt(c, "%016llx\n", (unsigned long long)titles[i]);
+    }
+    free(titles);
+    conn_reply(c, "END\n");
+}
+
+static int serve_client(s32 client, s32 srv) {
+    conn_t c;
+    memset(&c, 0, sizeof(c));
+    c.sock = client;
+    tune_client_socket(client);
+
+    char line[MAX_LINE];
+    /* Allow up to 60s idle between commands in shell/batch sessions */
+    while (conn_read_line(&c, line, sizeof(line), 60000) >= 0) {
+        if (line[0] == '\0') continue;
+
+        if (strcmp(line, "PING") == 0) {
+            conn_reply(&c, "PONG\n");
+        } else if (strcmp(line, "INFO") == 0) {
+            handle_info(&c);
+        } else if (strncmp(line, "LS ", 3) == 0) {
+            handle_ls(&c, line + 3);
+        } else if (strncmp(line, "GET ", 4) == 0) {
+            handle_get(&c, line + 4);
+        } else if (strncmp(line, "PUT ", 4) == 0) {
+            char *sp = strchr(line + 4, ' ');
+            if (!sp) {
+                conn_reply(&c, "ERR usage: PUT <size> <path>\n");
+            } else {
+                *sp = '\0';
+                long sz = strtol(line + 4, NULL, 10);
+                handle_put(&c, sp + 1, sz);
+            }
+        } else if (strncmp(line, "RM ", 3) == 0) {
+            conn_reply(&c, unlink(line + 3) == 0 ? "OK\n" : "ERR unlink: %d\n", errno);
+        } else if (strncmp(line, "MKDIR ", 6) == 0) {
+            conn_reply(&c, mkdir(line + 6, 0777) == 0 ? "OK\n" : "ERR mkdir: %d\n", errno);
+        } else if (strncmp(line, "RMDIR ", 6) == 0) {
+            conn_reply(&c, rmdir(line + 6) == 0 ? "OK\n" : "ERR rmdir: %d\n", errno);
+        } else if (strncmp(line, "NAND_LS ", 8) == 0) {
+            handle_nand_ls(&c, line + 8);
+        } else if (strncmp(line, "NAND_GET ", 9) == 0) {
+            handle_nand_get(&c, line + 9);
+        } else if (strncmp(line, "MEM ", 4) == 0) {
+            uint32_t addr = 0, len = 0;
+            if (sscanf(line + 4, "%x %u", &addr, &len) == 2) {
+                handle_mem_read(&c, addr, len);
+            } else {
+                conn_reply(&c, "ERR usage: MEM <hex_addr> <len>\n");
+            }
+        } else if (strncmp(line, "MEM_WRITE ", 10) == 0) {
+            uint32_t addr = 0, len = 0;
+            if (sscanf(line + 10, "%x %u", &addr, &len) == 2) {
+                handle_mem_write(&c, addr, len);
+            } else {
+                conn_reply(&c, "ERR usage: MEM_WRITE <hex_addr> <len>\n");
+            }
+        } else if (strncmp(line, "POKE32 ", 7) == 0) {
+            uint32_t addr = 0, val = 0;
+            if (sscanf(line + 7, "%x %x", &addr, &val) == 2) {
+                handle_poke32(&c, addr, val);
+            } else {
+                conn_reply(&c, "ERR usage: POKE32 <hex_addr> <hex_val>\n");
+            }
+        } else if (strcmp(line, "TITLES") == 0) {
+            handle_titles(&c);
+        } else if (strcmp(line, "USB_SCAN") == 0) {
+            handle_usb_scan(&c);
+        } else if (strcmp(line, "USB_HID_DESC") == 0) {
+            handle_hid_desc(&c);
+        } else if (strncmp(line, "USB_READ ", 9) == 0) {
+            handle_usb_read(&c, line + 9);
+        } else if (strncmp(line, "USB_READ_ID ", 12) == 0) {
+            handle_usb_read_id(&c, line + 12);
+        } else if (strncmp(line, "USB_READ_ALL ", 13) == 0) {
+            handle_usb_read_all(&c, line + 13);
+        } else if (strncmp(line, "USB_WRITE ", 10) == 0) {
+            handle_usb_write(&c, line + 10);
+        } else if (strcmp(line, "WPAD_STATUS") == 0) {
+            handle_wpad_status(&c);
+        } else if (strncmp(line, "TMD ", 4) == 0) {
+            u64 tid = strtoull(line + 4, NULL, 16);
+            handle_tmd(&c, tid);
+        } else if (strncmp(line, "LAUNCH ", 7) == 0) {
+            u64 tid = strtoull(line + 7, NULL, 16);
+            conn_reply(&c, "OK launching %016llx\n", (unsigned long long)tid);
+            net_close(client);
+            net_close(srv);
+            WII_Initialize();
+            WII_LaunchTitle(tid);
+            return 0;
+        } else if (strncmp(line, "IOS_RELOAD ", 11) == 0) {
+            int ver = atoi(line + 11);
+            s32 ret = IOS_ReloadIOS(ver);
+            conn_reply(&c, ret >= 0 ? "OK IOS=%d\n" : "ERR IOS_ReloadIOS: %d\n",
+                       ret >= 0 ? ver : ret);
+        } else if (strcmp(line, "REBOOT") == 0) {
+            conn_reply(&c, "OK rebooting\n");
+            net_close(client);
+            net_close(srv);
+            SYS_ResetSystem(SYS_RESTART, 0, 0);
+            return 0;
+        } else if (strcmp(line, "POWEROFF") == 0) {
+            conn_reply(&c, "OK poweroff\n");
+            net_close(client);
+            net_close(srv);
+            SYS_ResetSystem(SYS_POWEROFF, 0, 0);
+            return 0;
+        } else if (strcmp(line, "MENU") == 0) {
+            conn_reply(&c, "OK returning to menu\n");
+            net_close(client);
+            net_close(srv);
+            SYS_ResetSystem(SYS_RETURNTOMENU, 0, 0);
+            return 0;
+        } else if (strcmp(line, "EXIT") == 0) {
+            conn_reply(&c, "OK exiting to loader\n");
+            g_exit_requested = 1;
+            break;
+        } else if (strcmp(line, "QUIT") == 0) {
+            conn_reply(&c, "BYE\n");
+            break;
+        } else {
+            conn_reply(&c, "ERR unknown command\n");
+        }
+    }
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    s32 ios_ret = IOS_ReloadIOS(252);
+    if (ios_ret < 0)
+        printf("Aviso: no se pudo recargar IOS 252 (%d)\n", ios_ret);
+
+    init_video();
+    WPAD_Init();
+    PAD_Init();
+
+    printf("\x1b[2;0H=== Wii Debug Server v0.7 (WPAD_STATUS/IOS252) ===\n");
+    printf("Inicializando FAT (SD/USB)... ");
+    printf(fatInitDefault() ? "OK\n" : "FALLO\n");
+
+    printf("Inicializando ISFS (NAND)... ");
+    printf(ISFS_Initialize() >= 0 ? "OK\n" : "FALLO\n");
+
+    printf("Inicializando red (Wi-Fi/LAN)...\n");
+    s32 ret = -1;
+    for (int attempt = 1; attempt <= 10; attempt++) {
+        check_home_button();
+        if (g_exit_requested) return 0;
+        ret = net_init();
+        if (ret == 0) break;
+        printf("  Intento %d/10 (cod %d)...\n", attempt, ret);
+        usleep(500000);
+    }
+    if (ret < 0) {
+        printf("Error de red: %d.\n", ret);
+        printf("Verifica Wi-Fi 2.4GHz en Ajustes de Wii.\n");
+        printf("Presiona HOME (Wiimote) o START (GC) para salir.\n");
+        while (!g_exit_requested) {
+            check_home_button();
+            VIDEO_WaitVSync();
+        }
+        return 0;
+    }
+
+    u32 ip_u32 = net_gethostip();
+    struct in_addr addr_in;
+    addr_in.s_addr = ip_u32;
+    printf("IP de la Wii: %s  Puerto: %d\n", inet_ntoa(addr_in), SERVER_PORT);
+    printf("Listo. Presiona HOME (Wiimote) o START (GC) para salir.\n");
+
+    struct sockaddr_in server_addr, client_addr;
+    socklen_t client_len = sizeof(client_addr);
+    s32 srv = net_socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    tune_server_socket(srv);
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(SERVER_PORT);
+    server_addr.sin_addr.s_addr = INADDR_ANY;
+
+    if (net_bind(srv, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0 ||
+        net_listen(srv, 4) < 0) {
+        printf("Error al abrir puerto %d. Presiona HOME.\n", SERVER_PORT);
+        while (!g_exit_requested) {
+            check_home_button();
+            VIDEO_WaitVSync();
+        }
+        net_close(srv);
+        return 0;
+    }
+
+    while (!g_exit_requested) {
+        check_home_button();
+        struct pollsd pfd;
+        pfd.socket = srv;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (net_poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
+            client_len = sizeof(client_addr);
+            s32 cli = net_accept(srv, (struct sockaddr *)&client_addr, &client_len);
+            if (cli >= 0) {
+                printf("Cliente conectado (%s).\n", inet_ntoa(client_addr.sin_addr));
+                int keep = serve_client(cli, srv);
+                if (!keep) return 0;
+                net_close(cli);
+                printf("Cliente desconectado.\n");
+            }
+        }
+        VIDEO_WaitVSync();
+    }
+
+    net_close(srv);
+    ISFS_Deinitialize();
+    return 0;
+}
