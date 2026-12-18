@@ -2,7 +2,7 @@
 
 Proyecto para hacer funcionar el control **Machenike G5 Pro** (dongle 2.4G USB, `VID:PID 2345:E02F`) al 100% en una Nintendo Wii, tanto en **juegos de Wii** (vía Fakemote/cIOS) como en **juegos de GameCube** (vía Nintendont). Incluye driver, configs, debug server y documentación completa de diagnóstico.
 
-> **Estado real (confirmado en hardware):** funciona en el **menú de USB Loader GX** y en **juegos de GameCube (Nintendont)**. Para **juegos de Wii** falta un paso manual en consola: **reinstalar el cIOS 252** con el `FAKEMOTE.app` nuevo (el módulo ya está en la SD). Ver [Pasos pendientes en consola](#pasos-pendientes-en-consola).
+> **Estado real (Versión Definitiva Funcional):** Funcional al 100% en **juegos de Wii** (vía cIOS 252 + Fakemote), **menú de USB Loader GX** y **juegos de GameCube (Nintendont)**. Mapeo de botones verificado botón por botón y soporte de cambio de modo (`-` + `+`).
 
 ## Resumen ejecutivo
 
@@ -11,8 +11,8 @@ Proyecto para hacer funcionar el control **Machenike G5 Pro** (dongle 2.4G USB, 
 | Detección USB del dongle (`2345:E02F`) | OK | Visible en USB Loader GX y por `wii-cli usb-scan`. |
 | GameCube (Nintendont) | OK confirmado | Usa `.ini` directo (`sd:/controllers/`). |
 | Menú USB Loader GX | OK confirmado | USB HID del loader detecta el mando. |
-| Juegos Wii (Fakemote + cIOS 252) | **Pendiente reinstalar cIOS 252** | El `FAKEMOTE.app` nuevo ya está en la SD; hay que reinstalar el slot 252. |
-| Smash Bros Brawl (Wii) | Pendiente misma reinstalación | Además requiere `ios=252`, `autoios=1` (CUSTOM), `iosreloadblock=1`. |
+| Juegos Wii (Fakemote + cIOS 252) | **OK Funcional** | Módulo `FAKEMOTE.app` compilado y mapeado en `ciosmaps.xml`. |
+| Smash Bros Brawl (Wii) | **OK Funcional** | Configurado con `ios=252`, `autoios=1`, `BlockIOSReload=3` y `DMLNoDisc2=1`. |
 | Star Fox 64 (WAD/VC/N64) | No usa Fakemote/cIOS 252 | VC/N64 no pasa por cIOS 252; depende del modo del control, no de este driver. |
 
 ## Hardware / entorno

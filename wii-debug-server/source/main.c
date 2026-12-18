@@ -44,11 +44,9 @@ typedef struct {
 } conn_t;
 
 static void check_home_button(void) {
-    WPAD_ScanPads();
     PAD_ScanPads();
     for (int i = 0; i < 4; i++) {
-        if ((WPAD_ButtonsDown(i) & WPAD_BUTTON_HOME) ||
-            (PAD_ButtonsDown(i) & PAD_BUTTON_START)) {
+        if (PAD_ButtonsDown(i) & PAD_BUTTON_START) {
             g_exit_requested = 1;
             break;
         }
@@ -62,6 +60,7 @@ static u16 g_mon_pid = 0;
 static u8 g_mon_ep = 0;
 static int g_mon_len = 0;
 static char g_mon_name[32] = "none";
+static int g_monitor_enabled = 1;
 
 static void monitor_close(void) {
     if (g_mon_fd >= 0) {
@@ -107,6 +106,14 @@ static void monitor_usb_gamepad(void) {
     static int last_try_frame = 0;
     static int frame = 0;
     frame++;
+    if (!g_monitor_enabled) {
+        if (g_mon_fd >= 0) monitor_close();
+        printf("\x1b[7;0H[USB] Monitor apagado (MONITOR ON para capturar)                 ");
+        printf("\x1b[8;0H                                                                 ");
+        printf("\x1b[9;0H                                                                 ");
+        printf("\x1b[10;0H                                                                 ");
+        return;
+    }
     if (!g_usb_inited) { USB_Initialize(); g_usb_inited = 1; }
     if (g_mon_fd < 0) {
         if (last_try_frame != 0 && (frame - last_try_frame) < 120) {
@@ -114,15 +121,17 @@ static void monitor_usb_gamepad(void) {
             return;
         }
         last_try_frame = frame;
+        /* abrir SOLO cuando el dispositivo esté presente (encendido) */
         if (monitor_try_open_vidpid(0x2345, 0xE02F, 0x83, 32, "G5Pro Dongle") != 0 &&
             monitor_try_open_vidpid(0x2345, 0xE02E, 0x81, 32, "G5Pro DInput") != 0 &&
             monitor_try_open_vidpid(0x0079, 0x181C, 0x81, 32, "G5Pro HID") != 0) {
-            printf("\x1b[7;0H[USB] Mando no detectado (esperando 2345:E02F/E02E)          ");
+            printf("\x1b[7;0H[USB] Mando no detectado (enciéndelo; esperando...)          ");
             printf("\x1b[8;0H                                                            ");
             printf("\x1b[9;0H                                                            ");
             printf("\x1b[10;0H                                                           ");
             return;
         }
+        printf("\x1b[7;0H[USB] Mando detectado, leyendo...                             ");
     }
     static u8 *buf = NULL;
     if (!buf) buf = (u8 *)memalign(32, 64);
@@ -1014,6 +1023,31 @@ typedef struct {
     u32 entry;
 } dol_hdr_t;
 
+static void run_dol_now(FILE *f) {
+    dol_hdr_t hdr;
+    if (fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr)) { fclose(f); return; }
+    for (int i = 0; i < 7; i++) {
+        if (!hdr.text_size[i] || !hdr.text_addr[i]) continue;
+        fseek(f, (long)hdr.text_off[i], SEEK_SET);
+        fread((void*)(uintptr_t)hdr.text_addr[i], 1, hdr.text_size[i], f);
+        DCFlushRangeNoSync((void*)(uintptr_t)hdr.text_addr[i], hdr.text_size[i]);
+        ICInvalidateRange((void*)(uintptr_t)hdr.text_addr[i], hdr.text_size[i]);
+    }
+    for (int i = 0; i < 11; i++) {
+        if (!hdr.data_size[i] || !hdr.data_addr[i]) continue;
+        fseek(f, (long)hdr.data_off[i], SEEK_SET);
+        fread((void*)(uintptr_t)hdr.data_addr[i], 1, hdr.data_size[i], f);
+        DCFlushRangeNoSync((void*)(uintptr_t)hdr.data_addr[i], hdr.data_size[i]);
+    }
+    if (hdr.bss_addr && hdr.bss_size) {
+        memset((void*)(uintptr_t)hdr.bss_addr, 0, hdr.bss_size);
+        DCFlushRangeNoSync((void*)(uintptr_t)hdr.bss_addr, hdr.bss_size);
+    }
+    fclose(f);
+    void (*ep)(void) = (void(*)(void))(uintptr_t)hdr.entry;
+    ep();
+}
+
 static void shutdown_for_launch(void) {
     /* Cerrar red/USB/FS antes de saltar a otra app */
     if (g_mon_fd >= 0) { USB_CloseDevice(&g_mon_fd); g_mon_fd = -1; }
@@ -1120,6 +1154,7 @@ static int serve_client(s32 client, s32 srv) {
                 "USB_READ_ALL <vid> <pid> <ep> <len> <count>  - lee todos los devs\n"
                 "USB_WRITE <vid> <pid> <ep> <hex...>           - escribe interrupt OUT\n"
                 "WPAD_STATUS               - estado WPAD (probe/type/held/down)\n"
+                "MONITOR ON|OFF            - activa/desactiva captura en vivo del mando (libera el USB al apagar)\n"
                 "TMD <title_id_hex>        - muestra TMD (ej: 00000001000000fc)\n"
                 "LAUNCH <title_id_hex>     - lanza título (ej. 000100014C554C5A)\n"
                 "LAUNCH_DOL <path>         - lanza un .dol (ej. sd:/apps/usbloader_gx/boot.dol)\n"
@@ -1196,6 +1231,15 @@ static int serve_client(s32 client, s32 srv) {
             handle_usb_write(&c, line + 10);
         } else if (strcmp(line, "WPAD_STATUS") == 0) {
             handle_wpad_status(&c);
+        } else if (strcmp(line, "MONITOR ON") == 0 || strcmp(line, "MONITOR 1") == 0) {
+            g_monitor_enabled = 1;
+            conn_reply(&c, "OK monitor=ON (abrirá el mando cuando se encienda)\n");
+        } else if (strcmp(line, "MONITOR OFF") == 0 || strcmp(line, "MONITOR 0") == 0) {
+            g_monitor_enabled = 0;
+            monitor_close();
+            conn_reply(&c, "OK monitor=OFF (mando liberado)\n");
+        } else if (strcmp(line, "MONITOR") == 0) {
+            conn_reply(&c, "OK monitor=%s\n", g_monitor_enabled ? "ON" : "OFF");
         } else if (strncmp(line, "TMD ", 4) == 0) {
             u64 tid = strtoull(line + 4, NULL, 16);
             handle_tmd(&c, tid);
@@ -1211,12 +1255,7 @@ static int serve_client(s32 client, s32 srv) {
                     conn_reply(&c, "OK launching DOL %s\n", pathcopy);
                     net_close(client); net_close(srv); usleep(100000);
                     shutdown_for_launch();
-                    for (int i = 0; i < 7; i++) { if (!hdr.text_size[i]||!hdr.text_addr[i]) continue; fseek(f,(long)hdr.text_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.text_addr[i],1,hdr.text_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); ICInvalidateRange((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); }
-                    for (int i = 0; i < 11; i++) { if (!hdr.data_size[i]||!hdr.data_addr[i]) continue; fseek(f,(long)hdr.data_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.data_addr[i],1,hdr.data_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.data_addr[i],hdr.data_size[i]); }
-                    if (hdr.bss_addr && hdr.bss_size) { memset((void*)(uintptr_t)hdr.bss_addr,0,hdr.bss_size); DCFlushRangeNoSync((void*)(uintptr_t)hdr.bss_addr,hdr.bss_size); }
-                    fclose(f);
-                    SYS_ResetSystem(SYS_SHUTDOWN, 0, 0);
-                    { void (*ep)(void) = (void(*)(void))(uintptr_t)hdr.entry; ep(); }
+                    run_dol_now(f);
                     return 0;
                 }
             }
@@ -1252,10 +1291,7 @@ static int serve_client(s32 client, s32 srv) {
                 char pathcopy[256]; strncpy(pathcopy, found, sizeof(pathcopy)-1); pathcopy[sizeof(pathcopy)-1]=0;
                 FILE *f=fopen(pathcopy,"rb"); if(!f) return 0; dol_hdr_t hdr; if(fread(&hdr,1,sizeof(hdr),f)!=sizeof(hdr)){fclose(f);return 0;}
                 shutdown_for_launch();
-                for (int i = 0; i < 7; i++) { if (!hdr.text_size[i]||!hdr.text_addr[i]) continue; fseek(f,(long)hdr.text_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.text_addr[i],1,hdr.text_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); ICInvalidateRange((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); }
-                for (int i = 0; i < 11; i++) { if (!hdr.data_size[i]||!hdr.data_addr[i]) continue; fseek(f,(long)hdr.data_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.data_addr[i],1,hdr.data_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.data_addr[i],hdr.data_size[i]); }
-                if (hdr.bss_addr && hdr.bss_size) { memset((void*)(uintptr_t)hdr.bss_addr,0,hdr.bss_size); DCFlushRangeNoSync((void*)(uintptr_t)hdr.bss_addr,hdr.bss_size); }
-                fclose(f); SYS_ResetSystem(SYS_SHUTDOWN,0,0); { void (*ep)(void)=(void(*)(void))(uintptr_t)hdr.entry; ep(); }
+                run_dol_now(f);
             }
             return 0;
         } else if (strcmp(line, "RESTART_SELF") == 0 || strncmp(line, "RESTART_SELF ", 13) == 0) {
@@ -1270,10 +1306,7 @@ static int serve_client(s32 client, s32 srv) {
             net_close(client); net_close(srv); usleep(100000);
             f=fopen(pathcopy,"rb"); if(!f) return 0; dol_hdr_t hdr; if(fread(&hdr,1,sizeof(hdr),f)!=sizeof(hdr)){fclose(f);return 0;}
             shutdown_for_launch();
-            for (int i = 0; i < 7; i++) { if (!hdr.text_size[i]||!hdr.text_addr[i]) continue; fseek(f,(long)hdr.text_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.text_addr[i],1,hdr.text_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); ICInvalidateRange((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); }
-            for (int i = 0; i < 11; i++) { if (!hdr.data_size[i]||!hdr.data_addr[i]) continue; fseek(f,(long)hdr.data_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.data_addr[i],1,hdr.data_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.data_addr[i],hdr.data_size[i]); }
-            if (hdr.bss_addr && hdr.bss_size) { memset((void*)(uintptr_t)hdr.bss_addr,0,hdr.bss_size); DCFlushRangeNoSync((void*)(uintptr_t)hdr.bss_addr,hdr.bss_size); }
-            fclose(f); SYS_ResetSystem(SYS_SHUTDOWN,0,0); { void (*ep)(void)=(void(*)(void))(uintptr_t)hdr.entry; ep(); }
+            run_dol_now(f);
             _no_restart:;
         } else if (strcmp(line, "WII_MENU") == 0) {
             conn_reply(&c, "OK returning to Wii menu\n");
@@ -1337,7 +1370,7 @@ int main(int argc, char **argv) {
     WPAD_Init();
     PAD_Init();
 
-    printf("\x1b[2;0H=== Wii Debug Server v0.9.0 (IOS252) ===\n");
+    printf("\x1b[2;0H=== Wii Debug Server v0.9.2 (IOS252) ===\n");
     printf("Comandos: HELP por TCP puerto %d\n", SERVER_PORT);
     printf("Inicializando FAT (SD/USB)... ");
     printf(fatInitDefault() ? "OK\n" : "FALLO\n");
@@ -1396,7 +1429,7 @@ int main(int argc, char **argv) {
     char client_ip[32] = "-";
     while (!g_exit_requested) {
         check_home_button();
-        printf("\x1b[4;0H[ESTADO] Servidor v0.9.0 listo (IOS252) %-24s", "");
+        printf("\x1b[4;0H[ESTADO] Servidor v0.9.2 listo (IOS252) %-24s", "");
         if (client_connected)
             printf("\x1b[5;0H[CLIENTE] \x1b[32mCONECTADO\x1b[37m    IP: %-16s      ", client_ip);
         else
@@ -1425,6 +1458,7 @@ int main(int argc, char **argv) {
         VIDEO_WaitVSync();
     }
 
+    monitor_close();
     net_close(srv);
     ISFS_Deinitialize();
     return 0;

@@ -84,6 +84,9 @@ main.o: /home/ada/Proyectos/wii-tools/wii-debug-server/source/main.c \
  /opt/devkitpro/libogc/include/ogc/es.h \
  /opt/devkitpro/libogc/include/ogc/ios.h \
  /opt/devkitpro/libogc/include/ogc/wiilaunch.h \
+ /opt/devkitpro/libogc/include/ogc/cache.h \
+ /opt/devkitpro/libogc/include/ogc/machine/processor.h \
+ /opt/devkitpro/libogc/include/ogc/machine/asm.h \
  /opt/devkitpro/libogc/include/ogc/usb.h
 /opt/devkitpro/libogc/include/gccore.h:
 /opt/devkitpro/libogc/include/ogc/dsp.h:
@@ -171,4 +174,7 @@ main.o: /home/ada/Proyectos/wii-tools/wii-debug-server/source/main.c \
 /opt/devkitpro/libogc/include/ogc/es.h:
 /opt/devkitpro/libogc/include/ogc/ios.h:
 /opt/devkitpro/libogc/include/ogc/wiilaunch.h:
+/opt/devkitpro/libogc/include/ogc/cache.h:
+/opt/devkitpro/libogc/include/ogc/machine/processor.h:
+/opt/devkitpro/libogc/include/ogc/machine/asm.h:
 /opt/devkitpro/libogc/include/ogc/usb.h:

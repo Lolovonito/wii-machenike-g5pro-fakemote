@@ -3,7 +3,7 @@
 Servidor TCP para diagnóstico remoto de la Wii por Wi‑Fi/LAN. Pensado para depurar el control **Machenike G5 Pro** (Fakemote/Nintendont) y el estado del cIOS.
 
 ## Estado actual
-- Versión: **0.9.0**
+- Versión: **0.9.1**
 - IOS: **252** (se recarga a IOS 252 al iniciar)
 - Puerto: **7331**
 - Pantalla: muestra estado del servidor y estado de cliente (**CONECTADO/DESCONECTADO**, cambia color/texto, no lista historial).
