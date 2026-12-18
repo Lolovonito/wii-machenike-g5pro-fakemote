@@ -53,6 +53,111 @@ static void check_home_button(void) {
     }
 }
 
+static int g_usb_inited = 0;
+static s32 g_mon_fd = -1;
+static u16 g_mon_vid = 0;
+static u16 g_mon_pid = 0;
+static u8 g_mon_ep = 0;
+static int g_mon_len = 0;
+static char g_mon_name[32] = "none";
+
+static void monitor_close(void) {
+    if (g_mon_fd >= 0) {
+        USB_CloseDevice(&g_mon_fd);
+    }
+    g_mon_fd = -1;
+    g_mon_vid = g_mon_pid = 0;
+    g_mon_ep = 0;
+    g_mon_len = 0;
+    strcpy(g_mon_name, "none");
+}
+
+static int monitor_try_open_vidpid(u16 vid, u16 pid, u8 ep, int len, const char *name) {
+    usb_device_entry *devs = (usb_device_entry *)memalign(32, 16 * sizeof(usb_device_entry));
+    if (!devs) return -1;
+    u8 count = 0;
+    memset(devs, 0, 16 * sizeof(usb_device_entry));
+    if (USB_GetDeviceList(devs, 16, 0, &count) < 0) { free(devs); return -1; }
+    s32 fd = -1;
+    for (u8 i = 0; i < count; i++) {
+        if (devs[i].vid != vid || devs[i].pid != pid) continue;
+        if (USB_OpenDevice(devs[i].device_id, devs[i].vid, devs[i].pid, &fd) == 0) {
+            g_mon_fd = fd;
+            g_mon_vid = vid; g_mon_pid = pid; g_mon_ep = ep; g_mon_len = len;
+            strncpy(g_mon_name, name, sizeof(g_mon_name)-1);
+            g_mon_name[sizeof(g_mon_name)-1] = 0;
+            free(devs);
+            return 0;
+        }
+    }
+    free(devs);
+    return -1;
+}
+
+static u8 s_usb_read_buf[256] ATTRIBUTE_ALIGN(32);
+static volatile s32 g_usb_read_ret = -9999;
+static s32 usb_read_cb(s32 result, void *userdata) {
+    (void)userdata;
+    g_usb_read_ret = result;
+    return result;
+}
+static void monitor_usb_gamepad(void) {
+    static int last_try_frame = 0;
+    static int frame = 0;
+    frame++;
+    if (!g_usb_inited) { USB_Initialize(); g_usb_inited = 1; }
+    if (g_mon_fd < 0) {
+        if (last_try_frame != 0 && (frame - last_try_frame) < 120) {
+            printf("\x1b[7;0H[USB] Mando no detectado (reintentando...)                      ");
+            return;
+        }
+        last_try_frame = frame;
+        if (monitor_try_open_vidpid(0x2345, 0xE02F, 0x83, 32, "G5Pro Dongle") != 0 &&
+            monitor_try_open_vidpid(0x2345, 0xE02E, 0x81, 32, "G5Pro DInput") != 0 &&
+            monitor_try_open_vidpid(0x0079, 0x181C, 0x81, 32, "G5Pro HID") != 0) {
+            printf("\x1b[7;0H[USB] Mando no detectado (esperando 2345:E02F/E02E)          ");
+            printf("\x1b[8;0H                                                            ");
+            printf("\x1b[9;0H                                                            ");
+            printf("\x1b[10;0H                                                           ");
+            return;
+        }
+    }
+    static u8 *buf = NULL;
+    if (!buf) buf = (u8 *)memalign(32, 64);
+    if (!buf) return;
+    memset(buf, 0, 64);
+    g_usb_read_ret = -9999;
+    s32 r = USB_ReadIntrMsgAsync(g_mon_fd, g_mon_ep, (u16)g_mon_len, buf, usb_read_cb, NULL);
+    if (r < 0) {
+        printf("\x1b[7;0H[USB] %04X:%04X ep=%02X err=%d (reconectando)                 ", g_mon_vid, g_mon_pid, g_mon_ep, (int)r);
+        monitor_close();
+        return;
+    }
+    int waited = 0;
+    while (g_usb_read_ret == -9999 && waited < 60) {
+        usleep(4000);
+        waited += 4;
+    }
+    if (g_usb_read_ret == -9999) {
+        printf("\x1b[7;0H[USB] %s %04X:%04X ep=%02X sin datos (mueve el mando)      ", g_mon_name, g_mon_vid, g_mon_pid, g_mon_ep);
+        return;
+    }
+    if (g_usb_read_ret < 0) {
+        printf("\x1b[7;0H[USB] %s lectura err=%d                                      ", g_mon_name, (int)g_usb_read_ret);
+        monitor_close();
+        return;
+    }
+    printf("\x1b[7;0H[USB] %s %04X:%04X ep=%02X bytes=%d                         ", g_mon_name, g_mon_vid, g_mon_pid, g_mon_ep, (int)g_usb_read_ret);
+    printf("\x1b[8;0H%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X    ",
+           buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7],buf[8],buf[9],buf[10],buf[11],buf[12],buf[13],buf[14],buf[15]);
+    if (g_mon_len > 16)
+        printf("\x1b[9;0H%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X    ",
+               buf[16],buf[17],buf[18],buf[19],buf[20],buf[21],buf[22],buf[23],buf[24],buf[25],buf[26],buf[27],buf[28],buf[29],buf[30],buf[31]);
+    else
+        printf("\x1b[9;0H                                                            ");
+    printf("\x1b[10;0HHID id=%02X LX=%02X LY=%02X RX=%02X RY=%02X b7=%02X b8=%02X b9=%02X      ", buf[0], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9]);
+}
+
 static void init_video(void) {
     VIDEO_Init();
     rmode = VIDEO_GetPreferredMode(NULL);
@@ -629,13 +734,6 @@ static s32 find_open_by_ifclass(u8 want_class, u16 vid, u16 pid) {
     return found;
 }
 
-static u8 s_usb_read_buf[256] ATTRIBUTE_ALIGN(32);
-static volatile s32 g_usb_read_ret = -9999;
-static s32 usb_read_cb(s32 result, void *userdata) {
-    (void)userdata;
-    g_usb_read_ret = result;
-    return result;
-}
 
 static void handle_usb_read(conn_t *c, const char *args) {
     unsigned cls, vid, pid, ep;
@@ -839,9 +937,12 @@ static void handle_wpad_status(conn_t *c)
     WPAD_ScanPads();
     conn_fmt(c, "OK\n");
     for (int i = 0; i < 4; i++) {
+        u32 type = 0;
+        s32 probe = WPAD_Probe(i, &type);
         u32 held = WPAD_ButtonsHeld(i);
         u32 down = WPAD_ButtonsDown(i);
-        conn_fmt(c, "  [%d] held=%08x down=%08x\n", i, held, down);
+        conn_fmt(c, "  [%d] probe=%d type=%08x held=%08x down=%08x\n",
+                 i, (int)probe, (unsigned)type, held, down);
     }
     conn_reply(c, "END\n");
 }
@@ -1034,7 +1135,7 @@ int main(int argc, char **argv) {
     WPAD_Init();
     PAD_Init();
 
-    printf("\x1b[2;0H=== Wii Debug Server v0.7 (WPAD_STATUS/IOS252) ===\n");
+    printf("\x1b[2;0H=== Wii Debug Server v0.7.1 (WPAD_STATUS/IOS252) ===\n");
     printf("Inicializando FAT (SD/USB)... ");
     printf(fatInitDefault() ? "OK\n" : "FALLO\n");
 
@@ -1090,11 +1191,13 @@ int main(int argc, char **argv) {
 
     while (!g_exit_requested) {
         check_home_button();
+        printf("\x1b[6;0H[ESTADO] Servidor v0.7.1 listo (IOS252). Usa USB Loader GX/Nintendont.    ");
+
         struct pollsd pfd;
         pfd.socket = srv;
         pfd.events = POLLIN;
         pfd.revents = 0;
-        if (net_poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
+        if (net_poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
             client_len = sizeof(client_addr);
             s32 cli = net_accept(srv, (struct sockaddr *)&client_addr, &client_len);
             if (cli >= 0) {
