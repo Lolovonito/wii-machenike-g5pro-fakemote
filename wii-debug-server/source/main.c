@@ -862,6 +862,51 @@ static void handle_usb_read_id(conn_t *c, const char *args) {
     conn_reply(c, "END\n");
 }
 
+static void handle_usb_read_rid(conn_t *c, const char *args) {
+    unsigned vid, pid, ep, rid;
+    int len, count;
+    if (sscanf(args, "%x %x %x %d %d %x", &vid, &pid, &ep, &len, &count, &rid) != 6) {
+        conn_reply(c, "ERR usage: USB_READ_RID <vid> <pid> <ep> <len> <count> <report_id_hex>\n");
+        return;
+    }
+    monitor_close(); /* evitar conflicto con fd del monitor */
+    static int usb_inited = 0;
+    if (!usb_inited) { USB_Initialize(); usb_inited = 1; }
+    usb_device_entry *devs = (usb_device_entry *)memalign(32, 32 * sizeof(usb_device_entry));
+    if (!devs) { conn_reply(c, "ERR oom\n"); return; }
+    u8 cnt = 0;
+    USB_GetDeviceList(devs, 32, 0, &cnt);
+    s32 fd = -1;
+    for (u8 i = 0; i < cnt; i++) {
+        if (devs[i].vid != (u16)vid || devs[i].pid != (u16)pid) continue;
+        if (USB_OpenDevice(devs[i].device_id, devs[i].vid, devs[i].pid, &fd) == 0) break;
+    }
+    free(devs);
+    if (fd < 0) {
+        conn_reply(c, "ERR device not found (vid=%04x pid=%04x)\n", vid, pid);
+        return;
+    }
+    u8 *buf = (u8 *)memalign(32, len);
+    if (!buf) { USB_CloseDevice(&fd); conn_reply(c, "ERR oom\n"); return; }
+    conn_fmt(c, "OK vid=%04x pid=%04x ep=0x%02x len=%d count=%d rid=0x%02x\n", vid, pid, ep, len, count, rid);
+    int shown = 0;
+    for (int i = 0; i < count && shown < count; i++) {
+        g_usb_read_ret = -9999;
+        s32 r = USB_ReadIntrMsgAsync(fd, (u8)ep, (u16)len, buf, usb_read_cb, NULL);
+        if (r < 0) { conn_fmt(c, "  [%d] async_err=%d\n", i, r); break; }
+        int waited = 0;
+        while (g_usb_read_ret == -9999 && waited < 3000) { usleep(16000); waited += 16; }
+        if (g_usb_read_ret == -9999) { conn_fmt(c, "  [%d] timeout\n", i); break; }
+        if ((unsigned)buf[0] != rid) continue; /* filtra por report id */
+        conn_fmt(c, "  [%d] ret=%d data=", shown, g_usb_read_ret);
+        hex_dump(c, buf, (u32)((g_usb_read_ret > 0 && g_usb_read_ret < len) ? g_usb_read_ret : len));
+        shown++;
+    }
+    free(buf);
+    USB_CloseDevice(&fd);
+    conn_reply(c, "END\n");
+}
+
 static void handle_usb_read_all(conn_t *c, const char *args) {
     unsigned vid, pid, ep;
     int len, count;
@@ -1113,6 +1158,8 @@ static int serve_client(s32 client, s32 srv) {
             handle_usb_read_id(&c, line + 12);
         } else if (strncmp(line, "USB_READ_ALL ", 13) == 0) {
             handle_usb_read_all(&c, line + 13);
+        } else if (strncmp(line, "USB_READ_RID ", 13) == 0) {
+            handle_usb_read_rid(&c, line + 13);
         } else if (strncmp(line, "USB_WRITE ", 10) == 0) {
             handle_usb_write(&c, line + 10);
         } else if (strcmp(line, "WPAD_STATUS") == 0) {
@@ -1174,7 +1221,7 @@ int main(int argc, char **argv) {
     WPAD_Init();
     PAD_Init();
 
-    printf("\x1b[2;0H=== Wii Debug Server v0.8.0 (IOS252) ===\n");
+    printf("\x1b[2;0H=== Wii Debug Server v0.8.1 (IOS252) ===\n");
     printf("Comandos: HELP por TCP puerto %d\n", SERVER_PORT);
     printf("Inicializando FAT (SD/USB)... ");
     printf(fatInitDefault() ? "OK\n" : "FALLO\n");
@@ -1233,11 +1280,12 @@ int main(int argc, char **argv) {
     char client_ip[32] = "-";
     while (!g_exit_requested) {
         check_home_button();
-        printf("\x1b[4;0H[ESTADO] Servidor v0.8.0 listo (IOS252) %-24s", "");
+        printf("\x1b[4;0H[ESTADO] Servidor v0.8.1 listo (IOS252) %-24s", "");
         if (client_connected)
             printf("\x1b[5;0H[CLIENTE] \x1b[32mCONECTADO\x1b[37m    IP: %-16s      ", client_ip);
         else
             printf("\x1b[5;0H[CLIENTE] \x1b[31mDESCONECTADO\x1b[37m IP: %-16s      ", "-");
+        monitor_usb_gamepad();
 
         struct pollsd pfd;
         pfd.socket = srv;

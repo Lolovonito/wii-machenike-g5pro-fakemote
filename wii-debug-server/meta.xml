@@ -2,7 +2,7 @@
 <app version="1">
   <name>Wii Debug Server</name>
   <coder>ada</coder>
-  <version>0.8.0</version>
+  <version>0.8.1</version>
   <release_date>202612180000</release_date>
   <short_description>Debug TCP + diagnóstico USB/WPAD (IOS252)</short_description>
   <long_description>Servidor TCP (puerto 7331) para diagnóstico remoto: SD/USB/NAND, memoria, títulos/TMD, escaneo USB/HID y lectura de reportes del mando (Machenike G5 Pro). Comando HELP lista comandos. Corre bajo IOS 252.</long_description>
