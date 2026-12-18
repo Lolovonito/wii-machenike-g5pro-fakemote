@@ -2,9 +2,9 @@
 <app version="1">
   <name>Wii Debug Server</name>
   <coder>ada</coder>
-  <version>0.7.1</version>
-  <release_date>202612170000</release_date>
-  <short_description>Remote debug &amp; WPAD/USB diagnostics</short_description>
-  <long_description>TCP server for remote inspection, SD/USB/NAND file access, memory reads, WPAD status and raw USB/HID gamepad diagnostics over Wi-Fi/LAN. Runs under IOS 252.</long_description>
+  <version>0.8.0</version>
+  <release_date>202612180000</release_date>
+  <short_description>Debug TCP + diagnóstico USB/WPAD (IOS252)</short_description>
+  <long_description>Servidor TCP (puerto 7331) para diagnóstico remoto: SD/USB/NAND, memoria, títulos/TMD, escaneo USB/HID y lectura de reportes del mando (Machenike G5 Pro). Comando HELP lista comandos. Corre bajo IOS 252.</long_description>
   <ios version="252"/>
 </app>

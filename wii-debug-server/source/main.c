@@ -125,29 +125,37 @@ static void monitor_usb_gamepad(void) {
     static u8 *buf = NULL;
     if (!buf) buf = (u8 *)memalign(32, 64);
     if (!buf) return;
-    memset(buf, 0, 64);
-    g_usb_read_ret = -9999;
-    s32 r = USB_ReadIntrMsgAsync(g_mon_fd, g_mon_ep, (u16)g_mon_len, buf, usb_read_cb, NULL);
-    if (r < 0) {
-        printf("\x1b[7;0H[USB] %04X:%04X ep=%02X err=%d (reconectando)                 ", g_mon_vid, g_mon_pid, g_mon_ep, (int)r);
-        monitor_close();
-        return;
+    int got_gamepad = 0;
+    for (int tries = 0; tries < 6 && !got_gamepad; tries++) {
+        memset(buf, 0, 64);
+        g_usb_read_ret = -9999;
+        s32 r = USB_ReadIntrMsgAsync(g_mon_fd, g_mon_ep, (u16)g_mon_len, buf, usb_read_cb, NULL);
+        if (r < 0) {
+            printf("\x1b[7;0H[USB] %04X:%04X ep=%02X err=%d (reconectando)                 ", g_mon_vid, g_mon_pid, g_mon_ep, (int)r);
+            monitor_close();
+            return;
+        }
+        int waited = 0;
+        while (g_usb_read_ret == -9999 && waited < 40) {
+            usleep(4000);
+            waited += 4;
+        }
+        if (g_usb_read_ret == -9999) {
+            if (tries == 5) printf("\x1b[7;0H[USB] %s %04X:%04X ep=%02X sin datos (mueve el mando)      ", g_mon_name, g_mon_vid, g_mon_pid, g_mon_ep);
+            continue;
+        }
+        if (g_usb_read_ret < 0) {
+            printf("\x1b[7;0H[USB] %s lectura err=%d                                      ", g_mon_name, (int)g_usb_read_ret);
+            monitor_close();
+            return;
+        }
+        if (buf[0] == 0x04 || g_mon_vid != 0x2345 || g_mon_pid != 0xE02F) {
+            got_gamepad = 1;
+        } else if (tries == 5) {
+            got_gamepad = 1;
+        }
     }
-    int waited = 0;
-    while (g_usb_read_ret == -9999 && waited < 60) {
-        usleep(4000);
-        waited += 4;
-    }
-    if (g_usb_read_ret == -9999) {
-        printf("\x1b[7;0H[USB] %s %04X:%04X ep=%02X sin datos (mueve el mando)      ", g_mon_name, g_mon_vid, g_mon_pid, g_mon_ep);
-        return;
-    }
-    if (g_usb_read_ret < 0) {
-        printf("\x1b[7;0H[USB] %s lectura err=%d                                      ", g_mon_name, (int)g_usb_read_ret);
-        monitor_close();
-        return;
-    }
-    printf("\x1b[7;0H[USB] %s %04X:%04X ep=%02X bytes=%d                         ", g_mon_name, g_mon_vid, g_mon_pid, g_mon_ep, (int)g_usb_read_ret);
+    printf("\x1b[7;0H[USB] %s %04X:%04X ep=%02X bytes=%d id=%02X%s                ", g_mon_name, g_mon_vid, g_mon_pid, g_mon_ep, (int)g_usb_read_ret, buf[0], (buf[0]==0x04)?" GAMEPAD":" (no-gamepad)");
     printf("\x1b[8;0H%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X    ",
            buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7],buf[8],buf[9],buf[10],buf[11],buf[12],buf[13],buf[14],buf[15]);
     if (g_mon_len > 16)
@@ -155,7 +163,7 @@ static void monitor_usb_gamepad(void) {
                buf[16],buf[17],buf[18],buf[19],buf[20],buf[21],buf[22],buf[23],buf[24],buf[25],buf[26],buf[27],buf[28],buf[29],buf[30],buf[31]);
     else
         printf("\x1b[9;0H                                                            ");
-    printf("\x1b[10;0HHID id=%02X LX=%02X LY=%02X RX=%02X RY=%02X b7=%02X b8=%02X b9=%02X      ", buf[0], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9]);
+    printf("\x1b[10;0HGAMEPAD LX=%02X LY=%02X RX=%02X RY=%02X B7=%02X B8=%02X B9=%02X           ", buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9]);
 }
 
 static void init_video(void) {
@@ -1016,6 +1024,37 @@ static int serve_client(s32 client, s32 srv) {
 
         if (strcmp(line, "PING") == 0) {
             conn_reply(&c, "PONG\n");
+        } else if (strcmp(line, "HELP") == 0) {
+            conn_reply(&c,
+                "OK commands\n"
+                "PING                      - responde PONG (conectividad)\n"
+                "INFO                      - info de IOS y memoria\n"
+                "LS <path>                 - lista directorio SD/USB (ej: LS sd:/)\n"
+                "GET <path>                - descarga archivo\n"
+                "PUT <size> <path>         - recibe <size> bytes y guarda en <path>\n"
+                "RM <path>                 - borra archivo\n"
+                "MKDIR <path>              - crea directorio\n"
+                "RMDIR <path>              - borra directorio\n"
+                "NAND_LS <path>            - lista NAND (solo lectura)\n"
+                "NAND_GET <path>           - lee archivo de NAND\n"
+                "MEM <hex_addr> <len>      - lee memoria\n"
+                "MEM_WRITE <hex_addr> <len>- escribe memoria (len bytes siguen)\n"
+                "POKE32 <hex_addr> <val>   - escribe u32\n"
+                "TITLES                    - lista títulos instalados\n"
+                "USB_SCAN                  - escanea dispositivos USB HID/VEN\n"
+                "USB_HID_DESC              - descriptors HID\n"
+                "USB_READ <cls> <vid> <pid> <ep> <len> <count> - lee interrupt IN\n"
+                "USB_READ_ID <vid> <pid> <ep> <len> <count>   - lee por vid/pid\n"
+                "USB_READ_ALL <vid> <pid> <ep> <len> <count>  - lee todos los devs\n"
+                "USB_WRITE <vid> <pid> <ep> <hex...>           - escribe interrupt OUT\n"
+                "WPAD_STATUS               - estado WPAD (probe/type/held/down)\n"
+                "TMD <title_id_hex>        - muestra TMD (ej: 00000001000000fc)\n"
+                "LAUNCH <title_id_hex>     - lanza título\n"
+                "IOS_RELOAD <num>          - recarga IOS\n"
+                "REBOOT / POWEROFF / MENU  - reinicia/apaga/menu sistema\n"
+                "EXIT                      - sale al loader (HBC)\n"
+                "QUIT                      - cierra sesión cliente\n"
+                "END\n");
         } else if (strcmp(line, "INFO") == 0) {
             handle_info(&c);
         } else if (strncmp(line, "LS ", 3) == 0) {
@@ -1135,7 +1174,8 @@ int main(int argc, char **argv) {
     WPAD_Init();
     PAD_Init();
 
-    printf("\x1b[2;0H=== Wii Debug Server v0.7.1 (WPAD_STATUS/IOS252) ===\n");
+    printf("\x1b[2;0H=== Wii Debug Server v0.8.0 (IOS252) ===\n");
+    printf("Comandos: HELP por TCP puerto %d\n", SERVER_PORT);
     printf("Inicializando FAT (SD/USB)... ");
     printf(fatInitDefault() ? "OK\n" : "FALLO\n");
 
@@ -1189,9 +1229,15 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    int client_connected = 0;
+    char client_ip[32] = "-";
     while (!g_exit_requested) {
         check_home_button();
-        printf("\x1b[6;0H[ESTADO] Servidor v0.7.1 listo (IOS252). Usa USB Loader GX/Nintendont.    ");
+        printf("\x1b[4;0H[ESTADO] Servidor v0.8.0 listo (IOS252) %-24s", "");
+        if (client_connected)
+            printf("\x1b[5;0H[CLIENTE] \x1b[32mCONECTADO\x1b[37m    IP: %-16s      ", client_ip);
+        else
+            printf("\x1b[5;0H[CLIENTE] \x1b[31mDESCONECTADO\x1b[37m IP: %-16s      ", "-");
 
         struct pollsd pfd;
         pfd.socket = srv;
@@ -1201,11 +1247,15 @@ int main(int argc, char **argv) {
             client_len = sizeof(client_addr);
             s32 cli = net_accept(srv, (struct sockaddr *)&client_addr, &client_len);
             if (cli >= 0) {
-                printf("Cliente conectado (%s).\n", inet_ntoa(client_addr.sin_addr));
+                strncpy(client_ip, inet_ntoa(client_addr.sin_addr), sizeof(client_ip)-1);
+                client_ip[sizeof(client_ip)-1] = 0;
+                client_connected = 1;
+                printf("\x1b[5;0H[CLIENTE] \x1b[32mCONECTADO\x1b[37m    IP: %-16s      ", client_ip);
                 int keep = serve_client(cli, srv);
                 if (!keep) return 0;
                 net_close(cli);
-                printf("Cliente desconectado.\n");
+                client_connected = 0;
+                printf("\x1b[5;0H[CLIENTE] \x1b[31mDESCONECTADO\x1b[37m IP: %-16s      ", "-");
             }
         }
         VIDEO_WaitVSync();
