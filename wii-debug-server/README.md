@@ -3,7 +3,7 @@
 Servidor TCP para diagnóstico remoto de la Wii por Wi‑Fi/LAN. Pensado para depurar el control **Machenike G5 Pro** (Fakemote/Nintendont) y el estado del cIOS.
 
 ## Estado actual
-- Versión: **0.8.1**
+- Versión: **0.9.0**
 - IOS: **252** (se recarga a IOS 252 al iniciar)
 - Puerto: **7331**
 - Pantalla: muestra estado del servidor y estado de cliente (**CONECTADO/DESCONECTADO**, cambia color/texto, no lista historial).
@@ -39,7 +39,12 @@ Servidor TCP para diagnóstico remoto de la Wii por Wi‑Fi/LAN. Pensado para de
 | `USB_READ_ALL <vid> <pid> <ep> <len> <count>` | Lee todos los dispositivos. |
 | `USB_WRITE <vid> <pid> <ep> <hex...>` | Escribe interrupt OUT. |
 | `WPAD_STATUS` | Estado WPAD (probe/type/held/down). |
-| `LAUNCH <title_id_hex>` | Lanza título. |
+| `LAUNCH <title_id_hex>` | Lanza título por ID. |
+| `LAUNCH_DOL <path>` | Carga y ejecuta un DOL (ej. `sd:/apps/usbloader_gx/boot.dol`). |
+| `LAUNCH_HBC` | Lanza el Homebrew Channel. |
+| `LAUNCH_USBLOADER` | Abre USB Loader GX (busca su `boot.dol` en SD/USB). |
+| `RESTART_SELF [path]` | Reinicia este server (por defecto `sd:/apps/wii-debug-server/boot.dol`). |
+| `WII_MENU` | Regresa al menú de Wii. |
 | `IOS_RELOAD <num>` | Recarga IOS. |
 | `REBOOT` / `POWEROFF` / `MENU` | Reinicia / apaga / menú sistema. |
 | `EXIT` | Sale al loader (HBC). |

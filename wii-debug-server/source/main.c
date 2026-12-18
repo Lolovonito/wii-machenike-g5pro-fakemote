@@ -19,6 +19,8 @@
 #include <ogc/es.h>
 #include <ogc/ios.h>
 #include <ogc/wiilaunch.h>
+#include <ogc/cache.h>
+#include <ogc/machine/processor.h>
 #include <ogc/usb.h>
 
 #define SERVER_PORT    7331
@@ -1000,6 +1002,31 @@ static void handle_wpad_status(conn_t *c)
     conn_reply(c, "END\n");
 }
 
+typedef struct {
+    u32 text_off[7];
+    u32 data_off[11];
+    u32 text_addr[7];
+    u32 data_addr[11];
+    u32 text_size[7];
+    u32 data_size[11];
+    u32 bss_addr;
+    u32 bss_size;
+    u32 entry;
+} dol_hdr_t;
+
+static void shutdown_for_launch(void) {
+    /* Cerrar red/USB/FS antes de saltar a otra app */
+    if (g_mon_fd >= 0) { USB_CloseDevice(&g_mon_fd); g_mon_fd = -1; }
+    USB_Deinitialize();
+    ISFS_Deinitialize();
+    net_deinit();
+    WPAD_Shutdown();
+    VIDEO_SetBlack(TRUE);
+    VIDEO_Flush();
+    VIDEO_WaitVSync();
+}
+
+
 static void handle_tmd(conn_t *c, u64 tid) {
     u32 sz = 0;
     s32 ret = ES_GetStoredTMDSize(tid, &sz);
@@ -1094,7 +1121,12 @@ static int serve_client(s32 client, s32 srv) {
                 "USB_WRITE <vid> <pid> <ep> <hex...>           - escribe interrupt OUT\n"
                 "WPAD_STATUS               - estado WPAD (probe/type/held/down)\n"
                 "TMD <title_id_hex>        - muestra TMD (ej: 00000001000000fc)\n"
-                "LAUNCH <title_id_hex>     - lanza título\n"
+                "LAUNCH <title_id_hex>     - lanza título (ej. 000100014C554C5A)\n"
+                "LAUNCH_DOL <path>         - lanza un .dol (ej. sd:/apps/usbloader_gx/boot.dol)\n"
+                "LAUNCH_HBC                - ir al Homebrew Channel\n"
+                "LAUNCH_USBLOADER          - abre USB Loader GX\n"
+                "RESTART_SELF [path]       - reinicia este server (default sd:/apps/wii-debug-server/boot.dol)\n"
+                "WII_MENU                  - ir al menú de Wii\n"
                 "IOS_RELOAD <num>          - recarga IOS\n"
                 "REBOOT / POWEROFF / MENU  - reinicia/apaga/menu sistema\n"
                 "EXIT                      - sale al loader (HBC)\n"
@@ -1167,11 +1199,95 @@ static int serve_client(s32 client, s32 srv) {
         } else if (strncmp(line, "TMD ", 4) == 0) {
             u64 tid = strtoull(line + 4, NULL, 16);
             handle_tmd(&c, tid);
+        } else if (strncmp(line, "LAUNCH_DOL ", 11) == 0) {
+            char pathcopy[256];
+            strncpy(pathcopy, line + 11, sizeof(pathcopy)-1); pathcopy[sizeof(pathcopy)-1]=0;
+            FILE *f = fopen(pathcopy, "rb");
+            if (!f) { conn_reply(&c, "ERR no se pudo abrir DOL: %s\n", pathcopy); }
+            else {
+                dol_hdr_t hdr;
+                if (fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr)) { fclose(f); conn_reply(&c, "ERR DOL header\n"); }
+                else {
+                    conn_reply(&c, "OK launching DOL %s\n", pathcopy);
+                    net_close(client); net_close(srv); usleep(100000);
+                    shutdown_for_launch();
+                    for (int i = 0; i < 7; i++) { if (!hdr.text_size[i]||!hdr.text_addr[i]) continue; fseek(f,(long)hdr.text_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.text_addr[i],1,hdr.text_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); ICInvalidateRange((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); }
+                    for (int i = 0; i < 11; i++) { if (!hdr.data_size[i]||!hdr.data_addr[i]) continue; fseek(f,(long)hdr.data_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.data_addr[i],1,hdr.data_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.data_addr[i],hdr.data_size[i]); }
+                    if (hdr.bss_addr && hdr.bss_size) { memset((void*)(uintptr_t)hdr.bss_addr,0,hdr.bss_size); DCFlushRangeNoSync((void*)(uintptr_t)hdr.bss_addr,hdr.bss_size); }
+                    fclose(f);
+                    SYS_ResetSystem(SYS_SHUTDOWN, 0, 0);
+                    { void (*ep)(void) = (void(*)(void))(uintptr_t)hdr.entry; ep(); }
+                    return 0;
+                }
+            }
+        } else if (strcmp(line, "LAUNCH_HBC") == 0) {
+            conn_reply(&c, "OK launching HBC\n");
+            net_close(client); net_close(srv);
+            usleep(100000);
+            shutdown_for_launch();
+            WII_Initialize();
+            /* HBC title IDs */
+            WII_LaunchTitle(0x000100014C554C5FULL); /* LULZ */
+            WII_LaunchTitle(0x000100014A4F4449ULL); /* JODI */
+            WII_LaunchTitle(0x0001000141484250ULL); /* AHBP */
+            WII_LaunchTitle(0x00010001AF1BF516ULL); /* HAXX */
+            /* fallback to system menu */
+            WII_ReturnToMenu();
+            return 0;
+        } else if (strcmp(line, "LAUNCH_USBLOADER") == 0 || strcmp(line, "LAUNCH_USBGX") == 0) {
+            /* try common DOL paths */
+            const char *paths[] = {
+                "sd:/apps/usbloader_gx/boot.dol",
+                "usb:/apps/usbloader_gx/boot.dol",
+                "sd:/apps/usbloadergx/boot.dol",
+                "usb:/apps/usbloadergx/boot.dol",
+                NULL
+            };
+            const char *found = NULL;
+            for (int i=0; paths[i]; i++) { FILE *f=fopen(paths[i],"rb"); if(f){fclose(f); found=paths[i]; break;} }
+            if (!found) { conn_reply(&c, "ERR no se encontró boot.dol de USB Loader GX\n"); }
+            else {
+                conn_reply(&c, "OK launching USB Loader GX (%s)\n", found);
+                net_close(client); net_close(srv); usleep(100000);
+                char pathcopy[256]; strncpy(pathcopy, found, sizeof(pathcopy)-1); pathcopy[sizeof(pathcopy)-1]=0;
+                FILE *f=fopen(pathcopy,"rb"); if(!f) return 0; dol_hdr_t hdr; if(fread(&hdr,1,sizeof(hdr),f)!=sizeof(hdr)){fclose(f);return 0;}
+                shutdown_for_launch();
+                for (int i = 0; i < 7; i++) { if (!hdr.text_size[i]||!hdr.text_addr[i]) continue; fseek(f,(long)hdr.text_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.text_addr[i],1,hdr.text_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); ICInvalidateRange((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); }
+                for (int i = 0; i < 11; i++) { if (!hdr.data_size[i]||!hdr.data_addr[i]) continue; fseek(f,(long)hdr.data_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.data_addr[i],1,hdr.data_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.data_addr[i],hdr.data_size[i]); }
+                if (hdr.bss_addr && hdr.bss_size) { memset((void*)(uintptr_t)hdr.bss_addr,0,hdr.bss_size); DCFlushRangeNoSync((void*)(uintptr_t)hdr.bss_addr,hdr.bss_size); }
+                fclose(f); SYS_ResetSystem(SYS_SHUTDOWN,0,0); { void (*ep)(void)=(void(*)(void))(uintptr_t)hdr.entry; ep(); }
+            }
+            return 0;
+        } else if (strcmp(line, "RESTART_SELF") == 0 || strncmp(line, "RESTART_SELF ", 13) == 0) {
+            const char *p = (strncmp(line, "RESTART_SELF ", 13) == 0) ? (line + 13) : "sd:/apps/wii-debug-server/boot.dol";
+            /* verify exists, fallback to usb */
+            FILE *f = fopen(p, "rb");
+            char pathcopy[256];
+            if (f) { fclose(f); strncpy(pathcopy,p,sizeof(pathcopy)-1); }
+            else { strncpy(pathcopy, "usb:/apps/wii-debug-server/boot.dol", sizeof(pathcopy)-1); f=fopen(pathcopy,"rb"); if(!f){conn_reply(&c,"ERR no se encontró boot.dol para reinicio\n"); goto _no_restart;} fclose(f); }
+            pathcopy[sizeof(pathcopy)-1]=0;
+            conn_reply(&c, "OK restarting self (%s)\n", pathcopy);
+            net_close(client); net_close(srv); usleep(100000);
+            f=fopen(pathcopy,"rb"); if(!f) return 0; dol_hdr_t hdr; if(fread(&hdr,1,sizeof(hdr),f)!=sizeof(hdr)){fclose(f);return 0;}
+            shutdown_for_launch();
+            for (int i = 0; i < 7; i++) { if (!hdr.text_size[i]||!hdr.text_addr[i]) continue; fseek(f,(long)hdr.text_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.text_addr[i],1,hdr.text_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); ICInvalidateRange((void*)(uintptr_t)hdr.text_addr[i],hdr.text_size[i]); }
+            for (int i = 0; i < 11; i++) { if (!hdr.data_size[i]||!hdr.data_addr[i]) continue; fseek(f,(long)hdr.data_off[i],SEEK_SET); fread((void*)(uintptr_t)hdr.data_addr[i],1,hdr.data_size[i],f); DCFlushRangeNoSync((void*)(uintptr_t)hdr.data_addr[i],hdr.data_size[i]); }
+            if (hdr.bss_addr && hdr.bss_size) { memset((void*)(uintptr_t)hdr.bss_addr,0,hdr.bss_size); DCFlushRangeNoSync((void*)(uintptr_t)hdr.bss_addr,hdr.bss_size); }
+            fclose(f); SYS_ResetSystem(SYS_SHUTDOWN,0,0); { void (*ep)(void)=(void(*)(void))(uintptr_t)hdr.entry; ep(); }
+            _no_restart:;
+        } else if (strcmp(line, "WII_MENU") == 0) {
+            conn_reply(&c, "OK returning to Wii menu\n");
+            net_close(client); net_close(srv);
+            shutdown_for_launch();
+            WII_Initialize();
+            WII_ReturnToMenu();
+            return 0;
         } else if (strncmp(line, "LAUNCH ", 7) == 0) {
             u64 tid = strtoull(line + 7, NULL, 16);
             conn_reply(&c, "OK launching %016llx\n", (unsigned long long)tid);
             net_close(client);
             net_close(srv);
+            shutdown_for_launch();
             WII_Initialize();
             WII_LaunchTitle(tid);
             return 0;
@@ -1221,7 +1337,7 @@ int main(int argc, char **argv) {
     WPAD_Init();
     PAD_Init();
 
-    printf("\x1b[2;0H=== Wii Debug Server v0.8.1 (IOS252) ===\n");
+    printf("\x1b[2;0H=== Wii Debug Server v0.9.0 (IOS252) ===\n");
     printf("Comandos: HELP por TCP puerto %d\n", SERVER_PORT);
     printf("Inicializando FAT (SD/USB)... ");
     printf(fatInitDefault() ? "OK\n" : "FALLO\n");
@@ -1280,7 +1396,7 @@ int main(int argc, char **argv) {
     char client_ip[32] = "-";
     while (!g_exit_requested) {
         check_home_button();
-        printf("\x1b[4;0H[ESTADO] Servidor v0.8.1 listo (IOS252) %-24s", "");
+        printf("\x1b[4;0H[ESTADO] Servidor v0.9.0 listo (IOS252) %-24s", "");
         if (client_connected)
             printf("\x1b[5;0H[CLIENTE] \x1b[32mCONECTADO\x1b[37m    IP: %-16s      ", client_ip);
         else
