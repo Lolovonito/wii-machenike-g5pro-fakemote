@@ -15,7 +15,8 @@ Proyecto para usar el control **Machenike G5 Pro** (dongle 2.4G USB, `VID:PID 23
 
 | Artefacto | SHA-256 | Tamaño | Notas |
 |---|---|---|---|
-| `FAKEMOTE.app` | `eb78023d8528d5bcc22c7ef5a7750fa6ac1c3cfa1e9cb5d3e7c1fb1c2aaa35f2` | 34,308 B, 5 PHDR | Filtro `if#2`, mapeo XInput real, overrides Kirby/Tenkaichi 3, HOME en Classic. |
+| `FAKEMOTE.app` (base, probado) | `eb78023d8528d5bcc22c7ef5a7750fa6ac1c3cfa1e9cb5d3e7c1fb1c2aaa35f2` | 34,308 B, 5 PHDR | Filtro `if#2`, mapeo XInput real, overrides Kirby/Tenkaichi 3, HOME en Classic. |
+| `FAKEMOTE.app` (actual, 83c3b99) | `26ce87b4581c070645c6ffbaa4ca3ed24ae2c88084df2c8370f8f4ccac71a53a` | 34,628 B, 5 PHDR | Igual que el base + **arranque seguro**: elimina sondeo SI y escritura forzada de SYSCONF en `main()` para que USB Loader GX no se cuelgue en "Loading config files" tras reinstalar cIOS 252. |
 | `wii-debug-server` 0.10.3 | `2701cb76084f5929dc19995d96a89b56876c34e9d01de9f4704ebc8c794fa76c` | 540,448 B | DOL en `wii-debug-server/` y `sd-ready/apps/wii-debug-server/boot.dol`. |
 | Original en `~/Descargas/FAKEMOTE.app` | `aacbcf401d47332cf8d423aa14356967643f6f0f1a12124c2c4a27107c7244c2` | 31,440 B | Intacto; no modificar. |
 
