@@ -1,0 +1,13 @@
+# Artefactos de compilación y respaldos locales (no versionar)
+/backups/
+/fakemote/build/
+/wii-debug-server/build/
+/wii-debug-server/wii-debug-server.elf
+/wii-cli/target/
+*.o
+*.d
+*.elf
+*.map
+__pycache__/
+*.pyc
+.DS_Store

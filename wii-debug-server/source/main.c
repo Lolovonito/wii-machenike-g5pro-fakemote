@@ -22,6 +22,7 @@
 #include <ogc/cache.h>
 #include <ogc/machine/processor.h>
 #include <ogc/usb.h>
+#include <ogc/lwp_watchdog.h>
 
 #define SERVER_PORT    7331
 #define NET_CHUNK      4096
@@ -43,6 +44,59 @@ typedef struct {
     size_t tx_len;
 } conn_t;
 
+static int conn_fmt(conn_t *c, const char *fmt, ...);
+static int conn_reply(conn_t *c, const char *fmt, ...);
+
+#define WIIDS_VERSION  "0.10.3"
+
+/* Registro de eventos en RAM (ring buffer, sin SD, sin locks: monohilo) */
+#define LOG_MAX        256
+#define LOG_MSG_LEN    160
+typedef struct {
+    u64 tick;
+    char msg[LOG_MSG_LEN];
+} log_entry_t;
+static log_entry_t g_log[LOG_MAX];
+static int g_log_count = 0;
+static int g_log_head = 0;
+
+static void log_printf(const char *src, const char *fmt, ...) {
+    char buf[LOG_MSG_LEN];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    char entry[LOG_MSG_LEN];
+    int m = snprintf(entry, sizeof(entry), "[%s] %.*s", src, n, buf);
+    if (m < 0) return;
+    if ((size_t)m >= sizeof(entry)) m = (int)sizeof(entry) - 1;
+    memcpy(g_log[g_log_head].msg, entry, (size_t)m);
+    g_log[g_log_head].msg[m] = '\0';
+    g_log[g_log_head].tick = gettime();
+    g_log_head = (g_log_head + 1) % LOG_MAX;
+    if (g_log_count < LOG_MAX) g_log_count++;
+}
+
+static void log_dump(conn_t *c) {
+    int start = (g_log_head + LOG_MAX - g_log_count) % LOG_MAX;
+    conn_fmt(c, "OK log_count=%d\n", g_log_count);
+    for (int i = 0; i < g_log_count; i++) {
+        int idx = (start + i) % LOG_MAX;
+        conn_fmt(c, "[%llu] %s\n", (unsigned long long)g_log[idx].tick, g_log[idx].msg);
+    }
+    conn_reply(c, "END\n");
+}
+
+static void log_clear(void) {
+    g_log_count = 0;
+    g_log_head = 0;
+}
+
+/* Declaración adelantada (http_begin se usa en handle_titles_json antes de definirse) */
+static void http_begin(conn_t *c, int status, const char *ctype);
+
 static void check_home_button(void) {
     PAD_ScanPads();
     for (int i = 0; i < 4; i++) {
@@ -63,7 +117,7 @@ static char g_mon_name[32] = "none";
 static int g_monitor_enabled = 1;
 
 static void monitor_close(void) {
-    if (g_mon_fd >= 0) {
+    if (g_mon_fd != -1) {
         USB_CloseDevice(&g_mon_fd);
     }
     g_mon_fd = -1;
@@ -82,7 +136,32 @@ static int monitor_try_open_vidpid(u16 vid, u16 pid, u8 ep, int len, const char 
     s32 fd = -1;
     for (u8 i = 0; i < count; i++) {
         if (devs[i].vid != vid || devs[i].pid != pid) continue;
-        if (USB_OpenDevice(devs[i].device_id, devs[i].vid, devs[i].pid, &fd) == 0) {
+        s32 cand = -1;
+        if (USB_OpenDevice(devs[i].device_id, devs[i].vid, devs[i].pid, &cand) != 0) continue;
+        int ok = 0;
+        usb_devdesc udd;
+        memset(&udd, 0, sizeof(udd));
+        if (USB_GetDescriptors(cand, &udd) == 0) {
+            for (int c = 0; c < udd.bNumConfigurations && !ok; c++) {
+                usb_configurationdesc *cfg = &udd.configurations[c];
+                for (int j = 0; j < (int)cfg->bNumInterfaces && !ok; j++) {
+                    usb_interfacedesc *iface = &cfg->interfaces[j];
+                    if (iface->bInterfaceClass == 0xFF &&
+                        iface->bInterfaceSubClass == 0x5D &&
+                        iface->bInterfaceProtocol == 0x01) {
+                        for (int k = 0; k < (int)iface->bNumEndpoints; k++) {
+                            if (iface->endpoints[k].bEndpointAddress == ep) { ok = 1; break; }
+                        }
+                    }
+                }
+            }
+            USB_FreeDescriptors(&udd);
+        } else {
+            /* si no podemos leer descriptores, acepta el primero */
+            ok = 1;
+        }
+        if (ok) {
+            fd = cand;
             g_mon_fd = fd;
             g_mon_vid = vid; g_mon_pid = pid; g_mon_ep = ep; g_mon_len = len;
             strncpy(g_mon_name, name, sizeof(g_mon_name)-1);
@@ -90,9 +169,22 @@ static int monitor_try_open_vidpid(u16 vid, u16 pid, u8 ep, int len, const char 
             free(devs);
             return 0;
         }
+        USB_CloseDevice(&cand);
     }
     free(devs);
     return -1;
+}
+
+static u8 s_rc_led_on[32] ATTRIBUTE_ALIGN(32) = { 0x01, 0x03, 0x06 };
+static u8 s_rc_magic[32] ATTRIBUTE_ALIGN(32);
+
+static void rc_send_init(s32 fd) {
+    USB_WriteIntrMsg(fd, 0x02, 32, s_rc_led_on);
+    USB_ReadCtrlMsg(fd, 0xC1, 0x01, 0x0100, 0x0000, 20, s_rc_magic);
+}
+
+static int rc_btn(u16 bits, u16 mask) {
+    return (bits & mask) ? 1 : 0;
 }
 
 static u8 s_usb_read_buf[256] ATTRIBUTE_ALIGN(32);
@@ -107,74 +199,81 @@ static void monitor_usb_gamepad(void) {
     static int frame = 0;
     frame++;
     if (!g_monitor_enabled) {
-        if (g_mon_fd >= 0) monitor_close();
+        if (g_mon_fd != -1) monitor_close();
         printf("\x1b[7;0H[USB] Monitor apagado (MONITOR ON para capturar)                 ");
         printf("\x1b[8;0H                                                                 ");
         printf("\x1b[9;0H                                                                 ");
         printf("\x1b[10;0H                                                                 ");
+        printf("\x1b[11;0H                                                                 ");
         return;
     }
     if (!g_usb_inited) { USB_Initialize(); g_usb_inited = 1; }
-    if (g_mon_fd < 0) {
+    if (g_mon_fd == -1) {
         if (last_try_frame != 0 && (frame - last_try_frame) < 120) {
-            printf("\x1b[7;0H[USB] Mando no detectado (reintentando...)                      ");
+            printf("\x1b[7;0H[USB] Rock Candy no detectado (reintentando...)               ");
             return;
         }
         last_try_frame = frame;
-        /* abrir SOLO cuando el dispositivo esté presente (encendido) */
-        if (monitor_try_open_vidpid(0x2345, 0xE02F, 0x83, 32, "G5Pro Dongle") != 0 &&
-            monitor_try_open_vidpid(0x2345, 0xE02E, 0x81, 32, "G5Pro DInput") != 0 &&
-            monitor_try_open_vidpid(0x0079, 0x181C, 0x81, 32, "G5Pro HID") != 0) {
-            printf("\x1b[7;0H[USB] Mando no detectado (enciéndelo; esperando...)          ");
-            printf("\x1b[8;0H                                                            ");
-            printf("\x1b[9;0H                                                            ");
-            printf("\x1b[10;0H                                                           ");
+        if (monitor_try_open_vidpid(0x0E6F, 0x011F, 0x81, 32, "RockCandy") != 0) {
+            printf("\x1b[7;0H[USB] Rock Candy no detectado (conecta el mando; esperando...)   ");
+            printf("\x1b[8;0H                                                                 ");
+            printf("\x1b[9;0H                                                                 ");
+            printf("\x1b[10;0H                                                                 ");
+            printf("\x1b[11;0H                                                                 ");
             return;
         }
-        printf("\x1b[7;0H[USB] Mando detectado, leyendo...                             ");
+        rc_send_init(g_mon_fd);
+        printf("\x1b[7;0H[USB] Rock Candy detectado, leyendo...                          ");
     }
     static u8 *buf = NULL;
     if (!buf) buf = (u8 *)memalign(32, 64);
     if (!buf) return;
-    int got_gamepad = 0;
-    for (int tries = 0; tries < 6 && !got_gamepad; tries++) {
-        memset(buf, 0, 64);
-        g_usb_read_ret = -9999;
-        s32 r = USB_ReadIntrMsgAsync(g_mon_fd, g_mon_ep, (u16)g_mon_len, buf, usb_read_cb, NULL);
-        if (r < 0) {
-            printf("\x1b[7;0H[USB] %04X:%04X ep=%02X err=%d (reconectando)                 ", g_mon_vid, g_mon_pid, g_mon_ep, (int)r);
-            monitor_close();
-            return;
-        }
-        int waited = 0;
-        while (g_usb_read_ret == -9999 && waited < 40) {
-            usleep(4000);
-            waited += 4;
-        }
-        if (g_usb_read_ret == -9999) {
-            if (tries == 5) printf("\x1b[7;0H[USB] %s %04X:%04X ep=%02X sin datos (mueve el mando)      ", g_mon_name, g_mon_vid, g_mon_pid, g_mon_ep);
-            continue;
-        }
-        if (g_usb_read_ret < 0) {
-            printf("\x1b[7;0H[USB] %s lectura err=%d                                      ", g_mon_name, (int)g_usb_read_ret);
-            monitor_close();
-            return;
-        }
-        if (buf[0] == 0x04 || g_mon_vid != 0x2345 || g_mon_pid != 0xE02F) {
-            got_gamepad = 1;
-        } else if (tries == 5) {
-            got_gamepad = 1;
-        }
+    memset(buf, 0, 64);
+    DCInvalidateRange(buf, 64);
+    g_usb_read_ret = -9999;
+    s32 r = USB_ReadIntrMsgAsync(g_mon_fd, g_mon_ep, (u16)g_mon_len, buf, usb_read_cb, NULL);
+    if (r < 0) {
+        printf("\x1b[7;0H[USB] %04X:%04X ep=%02X err=%d (reintentando)                 ", g_mon_vid, g_mon_pid, g_mon_ep, (int)r);
+        return;
     }
-    printf("\x1b[7;0H[USB] %s %04X:%04X ep=%02X bytes=%d id=%02X%s                ", g_mon_name, g_mon_vid, g_mon_pid, g_mon_ep, (int)g_usb_read_ret, buf[0], (buf[0]==0x04)?" GAMEPAD":" (no-gamepad)");
+
+    int waited = 0;
+    while (g_usb_read_ret == -9999 && waited < 120) {
+        usleep(4000);
+        waited += 4;
+    }
+    if (g_usb_read_ret == -9999) {
+        printf("\x1b[7;0H[USB] RockCandy sin datos (mueve botones/sticks)               ");
+        return;
+    }
+    if (g_usb_read_ret < 0) {
+        printf("\x1b[7;0H[USB] RockCandy lectura err=%d (reintentando)                  ", (int)g_usb_read_ret);
+        return;
+    }
+    DCInvalidateRange(buf, 64);
+    int len = (int)g_usb_read_ret;
+    if (len < 20 || buf[1] != 0x14) {
+        printf("\x1b[7;0H[USB] RockCandy paquete no-XInput len=%d hdr=%02x %02x          ", len, buf[0], buf[1]);
+        return;
+    }
+    u16 buttons = (u16)(buf[2] | (buf[3] << 8));
+    u16 lx = len > 7 ? (u16)(buf[6] | (buf[7] << 8)) : 0;
+    u16 ly = len > 9 ? (u16)(buf[8] | (buf[9] << 8)) : 0;
+    u16 rx = len > 11 ? (u16)(buf[10] | (buf[11] << 8)) : 0;
+    u16 ry = len > 13 ? (u16)(buf[12] | (buf[13] << 8)) : 0;
+    printf("\x1b[7;0H[USB] %s %04X:%04X ep=%02X bytes=%d                            ", g_mon_name, g_mon_vid, g_mon_pid, g_mon_ep, len);
     printf("\x1b[8;0H%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X    ",
            buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7],buf[8],buf[9],buf[10],buf[11],buf[12],buf[13],buf[14],buf[15]);
-    if (g_mon_len > 16)
-        printf("\x1b[9;0H%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X    ",
-               buf[16],buf[17],buf[18],buf[19],buf[20],buf[21],buf[22],buf[23],buf[24],buf[25],buf[26],buf[27],buf[28],buf[29],buf[30],buf[31]);
-    else
-        printf("\x1b[9;0H                                                            ");
-    printf("\x1b[10;0HGAMEPAD LX=%02X LY=%02X RX=%02X RY=%02X B7=%02X B8=%02X B9=%02X           ", buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9]);
+    printf("\x1b[9;0H%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X    ",
+           buf[16],buf[17],buf[18],buf[19],buf[20],buf[21],buf[22],buf[23],buf[24],buf[25],buf[26],buf[27],buf[28],buf[29],buf[30],buf[31]);
+    printf("\x1b[10;0HA%d B%d X%d Y%d LB%d RB%d LT%d RT%d BK%d ST%d HM%d L3%d R3%d DU%d DD%d DL%d DR%d ",
+           rc_btn(buttons,0x1000), rc_btn(buttons,0x2000), rc_btn(buttons,0x8000), rc_btn(buttons,0x4000),
+           rc_btn(buttons,0x0100), rc_btn(buttons,0x0200), (len>4 && buf[4]>64), (len>5 && buf[5]>64),
+           rc_btn(buttons,0x0020), rc_btn(buttons,0x0010), rc_btn(buttons,0x0400), rc_btn(buttons,0x0040), rc_btn(buttons,0x0080),
+           rc_btn(buttons,0x0001), rc_btn(buttons,0x0002), rc_btn(buttons,0x0004),
+           rc_btn(buttons,0x0008));
+    printf("\x1b[11;0HLX=%04X LY=%04X RX=%04X RY=%04X LT=%02X RT=%02X                     ",
+           lx, ly, rx, ry, len>4?buf[4]:0, len>5?buf[5]:0);
 }
 
 static void init_video(void) {
@@ -359,8 +458,8 @@ static void handle_info(conn_t *c) {
     s32 ios_rev = IOS_GetRevision();
     uint32_t mem1_free = SYS_GetArena1Size();
     uint32_t mem2_free = SYS_GetArena2Size();
-    conn_reply(c, "OK IOS=%d(rev%d) AHBPROT=0x%08x MEM1_FREE=%u MEM2_FREE=%u\n",
-               ios_ver, ios_rev, ahbprot, mem1_free, mem2_free);
+    conn_reply(c, "OK IOS=%d(rev%d) AHBPROT=0x%08x MEM1_FREE=%u MEM2_FREE=%u VERSION=%s\n",
+               ios_ver, ios_rev, ahbprot, mem1_free, mem2_free, WIIDS_VERSION);
 }
 
 static void handle_ls(conn_t *c, const char *path) {
@@ -641,6 +740,8 @@ static void handle_usb_scan(conn_t *c) {
 /* ============ USB diagnostics: HID report descriptors + raw interrupt I/O ============ */
 
 static void hex_dump(conn_t *c, const u8 *buf, u32 len) {
+    /* límite defensivo: evita volcar memoria masiva si llega un ret negativo */
+    if (len > 4096) len = 4096;
     for (u32 i = 0; i < len; i++) {
         conn_fmt(c, "%02x", buf[i]);
         if ((i + 1) % 32 == 0)
@@ -743,7 +844,7 @@ static s32 find_open_by_ifclass(u8 want_class, u16 vid, u16 pid) {
                 icls = udd.configurations[0].interfaces[0].bInterfaceClass;
             USB_FreeDescriptors(&udd);
         }
-        if (icls == want_class) {
+        if (icls == want_class || want_class == 0 || want_class == 0xff) {
             found = fd;
             break;
         }
@@ -757,7 +858,8 @@ static s32 find_open_by_ifclass(u8 want_class, u16 vid, u16 pid) {
 static void handle_usb_read(conn_t *c, const char *args) {
     unsigned cls, vid, pid, ep;
     int len, count;
-    if (sscanf(args, "%x %x %x %x %d %d", &cls, &vid, &pid, &ep, &len, &count) != 6) {
+    if (sscanf(args, "%x %x %x %x %d %d", &cls, &vid, &pid, &ep, &len, &count) != 6
+        || len < 1 || len > 256 || count < 1 || count > 64) {
         conn_reply(c, "ERR usage: USB_READ <class> <vid> <pid> <ep> <len> <count>\n");
         return;
     }
@@ -767,7 +869,7 @@ static void handle_usb_read(conn_t *c, const char *args) {
         usb_inited = 1;
     }
     s32 fd = find_open_by_ifclass((u8)cls, (u16)vid, (u16)pid);
-    if (fd < 0) {
+    if (fd == -1) {
         conn_reply(c, "ERR device not found (class=%02x vid=%04x pid=%04x)\n", cls, vid, pid);
         return;
     }
@@ -794,8 +896,14 @@ static void handle_usb_read(conn_t *c, const char *args) {
             conn_fmt(c, "  [%d] timeout\n", i);
             break;
         }
-        conn_fmt(c, "  [%d] ret=%d data=", i, g_usb_read_ret);
-        hex_dump(c, buf, (u32)len);
+        int ret = (int)g_usb_read_ret;
+        if (ret < 0) {
+            conn_fmt(c, "  [%d] ret=%d (read error)\n", i, ret);
+            break;
+        }
+        int n = ret > len ? len : ret;
+        conn_fmt(c, "  [%d] ret=%d data=", i, ret);
+        hex_dump(c, buf, (u32)n);
     }
     free(buf);
     USB_CloseDevice(&fd);
@@ -810,6 +918,10 @@ static void handle_usb_read_id(conn_t *c, const char *args) {
     } else if (sscanf(args, "%x %x %d %d", &dev_id, &ep, &len, &count) == 4) {
         vid = pid = 0;
     } else {
+        conn_reply(c, "ERR usage: USB_READ_ID <vid> <pid> <ep> <len> <count> | <dev_id> <ep> <len> <count>\n");
+        return;
+    }
+    if (len < 1 || len > 256 || count < 1 || count > 64) {
         conn_reply(c, "ERR usage: USB_READ_ID <vid> <pid> <ep> <len> <count> | <dev_id> <ep> <len> <count>\n");
         return;
     }
@@ -837,7 +949,7 @@ static void handle_usb_read_id(conn_t *c, const char *args) {
     } else {
         fd = find_open_by_ifclass(0xff, (u16)vid, (u16)pid);
     }
-    if (fd < 0) {
+    if (fd == -1) {
         conn_reply(c, "ERR device not found (dev_id=%08x vid=%04x pid=%04x)\n",
                    dev_id, vid, pid);
         return;
@@ -865,8 +977,14 @@ static void handle_usb_read_id(conn_t *c, const char *args) {
             conn_fmt(c, "  [%d] timeout\n", i);
             break;
         }
-        conn_fmt(c, "  [%d] ret=%d data=", i, g_usb_read_ret);
-        hex_dump(c, buf, (u32)g_usb_read_ret);
+        int ret = (int)g_usb_read_ret;
+        if (ret < 0) {
+            conn_fmt(c, "  [%d] ret=%d (read error)\n", i, ret);
+            break;
+        }
+        int n = ret > len ? len : ret;
+        conn_fmt(c, "  [%d] ret=%d data=", i, ret);
+        hex_dump(c, buf, (u32)n);
     }
     free(buf);
     USB_CloseDevice(&fd);
@@ -876,7 +994,8 @@ static void handle_usb_read_id(conn_t *c, const char *args) {
 static void handle_usb_read_rid(conn_t *c, const char *args) {
     unsigned vid, pid, ep, rid;
     int len, count;
-    if (sscanf(args, "%x %x %x %d %d %x", &vid, &pid, &ep, &len, &count, &rid) != 6) {
+    if (sscanf(args, "%x %x %x %d %d %x", &vid, &pid, &ep, &len, &count, &rid) != 6
+        || len < 1 || len > 256 || count < 1 || count > 64) {
         conn_reply(c, "ERR usage: USB_READ_RID <vid> <pid> <ep> <len> <count> <report_id_hex>\n");
         return;
     }
@@ -893,7 +1012,7 @@ static void handle_usb_read_rid(conn_t *c, const char *args) {
         if (USB_OpenDevice(devs[i].device_id, devs[i].vid, devs[i].pid, &fd) == 0) break;
     }
     free(devs);
-    if (fd < 0) {
+    if (fd == -1) {
         conn_reply(c, "ERR device not found (vid=%04x pid=%04x)\n", vid, pid);
         return;
     }
@@ -908,9 +1027,12 @@ static void handle_usb_read_rid(conn_t *c, const char *args) {
         int waited = 0;
         while (g_usb_read_ret == -9999 && waited < 3000) { usleep(16000); waited += 16; }
         if (g_usb_read_ret == -9999) { conn_fmt(c, "  [%d] timeout\n", i); break; }
+        int ret = (int)g_usb_read_ret;
+        if (ret < 0) { conn_fmt(c, "  [%d] ret=%d (read error)\n", i, ret); break; }
         if ((unsigned)buf[0] != rid) continue; /* filtra por report id */
-        conn_fmt(c, "  [%d] ret=%d data=", shown, g_usb_read_ret);
-        hex_dump(c, buf, (u32)((g_usb_read_ret > 0 && g_usb_read_ret < len) ? g_usb_read_ret : len));
+        int n = ret > len ? len : ret;
+        conn_fmt(c, "  [%d] ret=%d data=", shown, ret);
+        hex_dump(c, buf, (u32)n);
         shown++;
     }
     free(buf);
@@ -921,7 +1043,8 @@ static void handle_usb_read_rid(conn_t *c, const char *args) {
 static void handle_usb_read_all(conn_t *c, const char *args) {
     unsigned vid, pid, ep;
     int len, count;
-    if (sscanf(args, "%x %x %x %d %d", &vid, &pid, &ep, &len, &count) != 5) {
+    if (sscanf(args, "%x %x %x %d %d", &vid, &pid, &ep, &len, &count) != 5
+        || len < 1 || len > 256 || count < 1 || count > 64) {
         conn_reply(c, "ERR usage: USB_READ_ALL <vid> <pid> <ep> <len> <count>\n");
         return;
     }
@@ -959,13 +1082,166 @@ static void handle_usb_read_all(conn_t *c, const char *args) {
                 conn_fmt(c, "    [%d] timeout\n", j);
                 break;
             }
-            conn_fmt(c, "    [%d] ret=%d data=", j, g_usb_read_ret);
-            hex_dump(c, s_usb_read_buf, (u32)g_usb_read_ret);
+            int ret = (int)g_usb_read_ret;
+            if (ret < 0) {
+                conn_fmt(c, "    [%d] ret=%d (read error)\n", j, ret);
+                break;
+            }
+            int n = ret > len ? len : ret;
+            conn_fmt(c, "    [%d] ret=%d data=", j, ret);
+            hex_dump(c, s_usb_read_buf, (u32)n);
         }
         USB_CloseDevice(&fd);
     }
     free(devs);
     conn_reply(c, "END\n");
+}
+
+
+
+static void handle_rc_led(conn_t *c, const char *args) {
+    unsigned vid = 0x0e6f, pid = 0x011f;
+    unsigned pattern = 2;
+    if (args && *args) sscanf(args, "%x %x %x", &vid, &pid, &pattern);
+    static int usb_inited = 0;
+    if (!usb_inited) { USB_Initialize(); usb_inited = 1; }
+    usb_device_entry *devs = (usb_device_entry *)memalign(32, 32 * sizeof(usb_device_entry));
+    if (!devs) { conn_reply(c, "ERR oom\n"); return; }
+    u8 cnt = 0;
+    USB_GetDeviceList(devs, 32, 0, &cnt);
+    conn_fmt(c, "OK enumerated=%u vid=%04x pid=%04x pattern=%u\n", cnt, vid, pid, pattern);
+    u8 led[3] = { 0x01, 0x03, (u8)(0x02 + (pattern % 4)) };
+    u8 led32[32];
+    memset(led32, 0, sizeof(led32));
+    memcpy(led32, led, 3);
+    u8 dummy[20];
+    memset(dummy, 0, sizeof(dummy));
+    for (u8 i = 0; i < cnt; i++) {
+        if (devs[i].vid != vid || devs[i].pid != pid) continue;
+        s32 fd = -1;
+        if (USB_OpenDevice(devs[i].device_id, devs[i].vid, devs[i].pid, &fd) != 0) continue;
+        s32 w = USB_WriteIntrMsg(fd, 0x02, 3, led);
+        s32 w2 = USB_WriteIntrMsg(fd, 0x02, 32, led32);
+        s32 ctl = USB_ReadCtrlMsg(fd, 0xC1, 0x01, 0x0100, 0x0000, 20, dummy);
+        conn_fmt(c, "  dev_id=%08x fd=%d write=%d write32=%d ctrl=%d ctrl_data=",
+                 (unsigned)devs[i].device_id, fd, w, w2, ctl);
+        hex_dump(c, dummy, 20);
+        USB_CloseDevice(&fd);
+    }
+    conn_reply(c, "END\n");
+    free(devs);
+}
+
+static void handle_rc_test(conn_t *c, const char *args) {
+    int count = 1;
+    if (args && *args) sscanf(args, "%d", &count);
+    if (count < 1 || count > 16) count = 1;
+    monitor_close();
+    if (!g_usb_inited) {
+        USB_Initialize();
+        g_usb_inited = 1;
+    }
+    if (monitor_try_open_vidpid(0x0E6F, 0x011F, 0x81, 32, "RockCandy") != 0) {
+        conn_reply(c, "ERR Rock Candy no detectado\n");
+        return;
+    }
+    rc_send_init(g_mon_fd);
+    conn_fmt(c, "OK RockCandy %04X:%04X fd=%d ep=%02x count=%d\n", g_mon_vid, g_mon_pid,
+             (int)g_mon_fd, g_mon_ep, count);
+    int shown = 0;
+    for (int tries = 0; tries < count * 4 && shown < count; tries++) {
+        memset(s_usb_read_buf, 0, sizeof(s_usb_read_buf));
+        g_usb_read_ret = -9999;
+        s32 r = USB_ReadIntrMsgAsync(g_mon_fd, g_mon_ep, (u16)g_mon_len, s_usb_read_buf,
+                                     usb_read_cb, NULL);
+        if (r < 0) {
+            conn_fmt(c, "  [%d] async_err=%d\n", shown, (int)r);
+            break;
+        }
+        int waited = 0;
+        while (g_usb_read_ret == -9999 && waited < 300) {
+            usleep(4000);
+            waited += 4;
+        }
+        if (g_usb_read_ret == -9999) {
+            conn_fmt(c, "  [%d] timeout (mueve los botones)\n", shown);
+            continue;
+        }
+        if (g_usb_read_ret < 0) {
+            conn_fmt(c, "  [%d] read_err=%d\n", shown, (int)g_usb_read_ret);
+            break;
+        }
+        int len = (int)g_usb_read_ret;
+        if (len < 20 || s_usb_read_buf[1] != 0x14) {
+            conn_fmt(c, "  [skip] len=%d esperando reporte XInput\n", len);
+            continue;
+        }
+        conn_fmt(c, "  [%d] ret=%d data=", shown, len);
+        hex_dump(c, s_usb_read_buf, (u32)len);
+        u16 buttons = (u16)(s_usb_read_buf[2] | (s_usb_read_buf[3] << 8));
+        conn_fmt(c, "  [%d] btn=%04X A=%d B=%d X=%d Y=%d LB=%d RB=%d HOME=%d START=%d "
+                    "BACK=%d L3=%d R3=%d DU=%d DD=%d DL=%d DR=%d LT=%02X RT=%02X "
+                    "LX=%04X LY=%04X RX=%04X RY=%04X\n",
+                 shown, buttons, rc_btn(buttons, 0x1000), rc_btn(buttons, 0x2000),
+                 rc_btn(buttons, 0x8000), rc_btn(buttons, 0x4000), rc_btn(buttons, 0x0100),
+                 rc_btn(buttons, 0x0200), rc_btn(buttons, 0x0400), rc_btn(buttons, 0x0010),
+                 rc_btn(buttons, 0x0020), rc_btn(buttons, 0x0040), rc_btn(buttons, 0x0080),
+                 rc_btn(buttons, 0x0001), rc_btn(buttons, 0x0002), rc_btn(buttons, 0x0004),
+                 rc_btn(buttons, 0x0008), s_usb_read_buf[4], s_usb_read_buf[5],
+                 (u16)(s_usb_read_buf[6] | (s_usb_read_buf[7] << 8)),
+                 (u16)(s_usb_read_buf[8] | (s_usb_read_buf[9] << 8)),
+                 (u16)(s_usb_read_buf[10] | (s_usb_read_buf[11] << 8)),
+                 (u16)(s_usb_read_buf[12] | (s_usb_read_buf[13] << 8)));
+        shown++;
+    }
+    monitor_close();
+    conn_reply(c, "END\n");
+}
+
+static void handle_usb_write_id(conn_t *c, const char *args) {
+    unsigned dev_id, ep;
+    char hex[512];
+    if (sscanf(args, "%x %x %511s", &dev_id, &ep, hex) != 3) {
+        conn_reply(c, "ERR usage: USB_WRITE_ID <dev_id_hex> <ep> <hexbytes>\n");
+        return;
+    }
+    static int usb_inited = 0;
+    if (!usb_inited) {
+        USB_Initialize();
+        usb_inited = 1;
+    }
+    usb_device_entry *devs = (usb_device_entry *)memalign(32, 32 * sizeof(usb_device_entry));
+    if (!devs) {
+        conn_reply(c, "ERR oom\n");
+        return;
+    }
+    u8 cnt = 0;
+    USB_GetDeviceList(devs, 32, 0, &cnt);
+    s32 fd = -1;
+    for (u8 i = 0; i < cnt; i++) {
+        if ((u32)devs[i].device_id == dev_id) {
+            if (USB_OpenDevice(devs[i].device_id, devs[i].vid, devs[i].pid, &fd) == 0) break;
+        }
+    }
+    free(devs);
+    if (fd == -1) {
+        conn_reply(c, "ERR device not found (dev_id=%08x)\n", dev_id);
+        return;
+    }
+    u8 *buf = (u8 *)memalign(32, 256);
+    if (!buf) { USB_CloseDevice(&fd); conn_reply(c, "ERR oom\n"); return; }
+    memset(buf, 0, 256);
+    int n = parse_hex_bytes(hex, buf, 256);
+    if (n <= 0) {
+        free(buf);
+        conn_reply(c, "ERR bad hex\n");
+        USB_CloseDevice(&fd);
+        return;
+    }
+    s32 r = USB_WriteIntrMsg(fd, (u8)ep, (u16)n, buf);
+    free(buf);
+    conn_fmt(c, "OK fd=%d ep=0x%02x len=%d ret=%d\n", fd, ep, n, r);
+    USB_CloseDevice(&fd);
 }
 
 static void handle_usb_write(conn_t *c, const char *args) {
@@ -981,19 +1257,259 @@ static void handle_usb_write(conn_t *c, const char *args) {
         usb_inited = 1;
     }
     s32 fd = find_open_by_ifclass((u8)cls, (u16)vid, (u16)pid);
-    if (fd < 0) {
+    if (fd == -1) {
         conn_reply(c, "ERR device not found (class=%02x vid=%04x pid=%04x)\n", cls, vid, pid);
         return;
     }
-    u8 buf[256];
-    int n = parse_hex_bytes(hex, buf, sizeof(buf));
+    u8 *buf = (u8 *)memalign(32, 256);
+    if (!buf) { USB_CloseDevice(&fd); conn_reply(c, "ERR oom\n"); return; }
+    memset(buf, 0, 256);
+    int n = parse_hex_bytes(hex, buf, 256);
     if (n <= 0) {
+        free(buf);
         conn_reply(c, "ERR bad hex\n");
+        USB_CloseDevice(&fd);
         return;
     }
     s32 r = USB_WriteIntrMsg(fd, (u8)ep, (u16)n, buf);
+    free(buf);
     conn_reply(c, "OK fd=%d ep=0x%02x len=%d ret=%d\n", fd, ep, n, r);
     USB_CloseDevice(&fd);
+}
+
+/* ============ USB_BTN: decodifica botones de mando USB (G5 Pro XInput) ============ */
+
+typedef struct {
+    u64 tick;
+    int ok;
+    int hs_ret;
+    int err;
+    int mode;   /* 0 = XInput, 1 = HID 0x04 */
+    int home, a, b, x, y, l1, r1;
+    int start, back, l3, r3;
+    int l2, r2;   /* gatillos analógicos crudos 0..255 */
+    int dpad_up, dpad_down, dpad_left, dpad_right;
+    u16 lx, ly, rx, ry;
+    int raw_len;
+    u8 raw[64];
+} usb_btn_state_t;
+static usb_btn_state_t g_btn_state;
+static int g_btn_have = 0;
+static int g_last_home = -1;
+
+static int usb_btn_parse_args(const char *args, unsigned *vid, unsigned *pid,
+                              u8 *ep, int *count, int *force_hid) {
+    *vid = 0x2345; *pid = 0xe02f; *ep = 0x81; *count = 1; *force_hid = 0;
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%s", args ? args : "");
+    char *save = NULL;
+    char *tok = strtok_r(tmp, " \t", &save);
+    int n = 0;
+    while (tok) {
+        if (strcasecmp(tok, "hid") == 0) {
+            *force_hid = 1;
+        } else {
+            unsigned v = strtoul(tok, NULL, 16);
+            if (n == 0) *vid = v;
+            else if (n == 1) *pid = v;
+            else if (n == 2) *ep = (u8)v;
+            else if (n == 3) *count = (int)v;
+            n++;
+        }
+        tok = strtok_r(NULL, " \t", &save);
+    }
+    if (*count < 1) *count = 1;
+    if (*count > 16) *count = 16;
+    return 0;
+}
+
+/* Abre vid/pid (reusa lógica de USB_READ_ID/USB_READ) y lee un reporte interrupt.
+ * Reintenta lecturas ante errores intermitentes (-5) o paquetes basura.
+ * Retorna: 0 ok, -1 no encontrado, -2 timeout, -3 async_err, -4 read_err. */
+static int usb_btn_read_once(unsigned vid, unsigned pid, u8 ep, int force_hid,
+                             usb_btn_state_t *st) {
+    static int usb_inited = 0;
+    if (!usb_inited) { USB_Initialize(); usb_inited = 1; }
+    memset(st, 0, sizeof(*st));
+    st->tick = gettime();
+    st->hs_ret = -1;
+    s32 fd = find_open_by_ifclass(0xff, (u16)vid, (u16)pid);
+    if (fd == -1) return -1;
+    u8 *buf = (u8 *)memalign(32, 64);
+    if (!buf) { USB_CloseDevice(&fd); return -1; }
+    /* No enviar handshake por ep 0x01: el dongle ya entrega XInput y el
+     * write devuelve -5 dejando lecturas -5 en el mismo fd (poll2 sin write
+     * lee 4/4 reportes). */
+    int result = -4;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        memset(buf, 0, 64);
+        DCInvalidateRange(buf, 64);
+        g_usb_read_ret = -9999;
+        /* G5 Pro usa reportes de 32 bytes max en ep 0x81 (igual que machinike_g5pro.c). */
+        s32 r = USB_ReadIntrMsgAsync(fd, ep, 32, buf, usb_read_cb, NULL);
+        if (r < 0) {
+            st->err = (int)r;
+            result = -3;
+            usleep(4000);
+            continue;
+        }
+        int waited = 0;
+        while (g_usb_read_ret == -9999 && waited < 3000) {
+            usleep(16000);
+            waited += 16;
+        }
+        if (g_usb_read_ret == -9999) { result = -2; break; } /* timeout */
+        int len = (int)g_usb_read_ret;
+        if (len <= 0) {
+            st->err = len;
+            result = -4;
+            if (len == -5) continue; /* read_err intermitente del dongle */
+            break;
+        }
+        DCInvalidateRange(buf, 64);
+        int hid = force_hid;
+        if (!hid && len >= 20 && buf[0] == 0x00 && buf[1] == 0x14) hid = 0;   /* XInput */
+        else if (len > 9 && buf[0] == 0x04) hid = 1;                         /* HID 0x04 */
+        else { st->err = len; result = -4; continue; } /* frame ajeno: reintenta */
+
+        st->mode = hid;
+        st->ok = 1;
+        st->raw_len = len > 64 ? 64 : len;
+        memcpy(st->raw, buf, (size_t)st->raw_len);
+
+        if (!hid) {
+            /* Layout XInput real del G5 Pro (mapeo controlado):
+               buf[2]: D-pad 0x01 UP 0x02 DOWN 0x04 LEFT 0x08 RIGHT
+                       0x10 START 0x20 BACK 0x40 L3 0x80 R3
+               buf[3]: 0x01 L1 0x02 R1 0x04 HOME
+                       A/B y X/Y invertidos (tipo Switch):
+                       A=0x20 B=0x10 Y=0x40 X=0x80
+               buf[4]/buf[5]: gatillos L2/R2 analógicos 0..255
+               buf[6..13]: LX LY RX RY s16 LE */
+            u8 buttons = buf[2];
+            u8 buttons2 = buf[3];
+            st->dpad_up = !!(buttons & 0x01);
+            st->dpad_down = !!(buttons & 0x02);
+            st->dpad_left = !!(buttons & 0x04);
+            st->dpad_right = !!(buttons & 0x08);
+            st->start = !!(buttons & 0x10);
+            st->back = !!(buttons & 0x20);
+            st->l3 = !!(buttons & 0x40);
+            st->r3 = !!(buttons & 0x80);
+            st->l1 = !!(buttons2 & 0x01);
+            st->r1 = !!(buttons2 & 0x02);
+            st->home = !!(buttons2 & 0x04);
+            st->b = !!(buttons2 & 0x10);
+            st->a = !!(buttons2 & 0x20);
+            st->y = !!(buttons2 & 0x40);
+            st->x = !!(buttons2 & 0x80);
+            st->l2 = buf[4];
+            st->r2 = buf[5];
+            st->lx = (u16)(buf[6] | (buf[7] << 8));
+            st->ly = (u16)(buf[8] | (buf[9] << 8));
+            st->rx = (u16)(buf[10] | (buf[11] << 8));
+            st->ry = (u16)(buf[12] | (buf[13] << 8));
+        } else {
+            /* HID report 0x04: HOME = buf[9]&0x80, A/B/X/Y = buf[7] 0x01/0x02/0x04/0x08 */
+            st->home = len > 9 ? !!(buf[9] & 0x80) : 0;
+            st->a = len > 7 ? !!(buf[7] & 0x01) : 0;
+            st->b = len > 7 ? !!(buf[7] & 0x02) : 0;
+            st->x = len > 7 ? !!(buf[7] & 0x04) : 0;
+            st->y = len > 7 ? !!(buf[7] & 0x08) : 0;
+            st->dpad_left = len > 7 ? !!(buf[7] & 0x40) : 0;
+            st->dpad_right = len > 7 ? !!(buf[7] & 0x80) : 0;
+            st->dpad_up = len > 8 ? !!(buf[8] & 0x01) : 0;
+            st->dpad_down = len > 8 ? !!(buf[8] & 0x02) : 0;
+            st->start = len > 8 ? !!(buf[8] & 0x08) : 0;
+        }
+        result = 0;
+        break;
+    }
+    free(buf);
+    USB_CloseDevice(&fd);
+    return result;
+}
+
+static void usb_btn_raw_hex(char *out, size_t outsz, const u8 *raw, int len) {
+    static const char hex[] = "0123456789abcdef";
+    size_t j = 0;
+    if (len < 0) len = 0;
+    for (int i = 0; i < len && j + 2 < outsz; i++) {
+        out[j++] = hex[raw[i] >> 4];
+        out[j++] = hex[raw[i] & 0x0f];
+    }
+    out[j] = '\0';
+}
+
+static void usb_btn_write_json(conn_t *c, const usb_btn_state_t *st) {
+    char rawhex[129];
+    usb_btn_raw_hex(rawhex, sizeof(rawhex), st->raw, st->raw_len);
+    conn_fmt(c, "{\"ok\":1,\"mode\":\"%s\",\"tick\":%llu,\"home\":%d,\"a\":%d,\"b\":%d,\"x\":%d,\"y\":%d,\"l1\":%d,\"r1\":%d,\"l2\":%d,\"r2\":%d,\"start\":%d,\"back\":%d,\"l3\":%d,\"r3\":%d,\"dpad\":{\"up\":%d,\"down\":%d,\"left\":%d,\"right\":%d},\"lx\":%u,\"ly\":%u,\"rx\":%u,\"ry\":%u,\"raw\":\"%s\"}",
+             st->mode ? "hid04" : "xinput",
+             (unsigned long long)st->tick,
+             st->home, st->a, st->b, st->x, st->y, st->l1, st->r1, st->l2, st->r2,
+             st->start, st->back, st->l3, st->r3,
+             st->dpad_up, st->dpad_down, st->dpad_left, st->dpad_right,
+             st->lx, st->ly, st->rx, st->ry, rawhex);
+}
+
+static void usb_btn_print_text(conn_t *c, unsigned vid, unsigned pid, u8 ep, const usb_btn_state_t *st) {
+    if (!st->ok) {
+        conn_fmt(c, "OK vid=%04x pid=%04x ep=0x%02x mode=%s error=no_data\n",
+                 vid, pid, ep, st->mode ? "hid04" : "xinput");
+        return;
+    }
+    conn_fmt(c, "OK vid=%04x pid=%04x ep=0x%02x mode=%s\n",
+             vid, pid, ep, st->mode ? "hid04" : "xinput");
+    conn_fmt(c, "  HOME=%d A=%d B=%d X=%d Y=%d L1=%d R1=%d\n",
+             st->home, st->a, st->b, st->x, st->y, st->l1, st->r1);
+    conn_fmt(c, "  START=%d BACK=%d L3=%d R3=%d\n",
+             st->start, st->back, st->l3, st->r3);
+    conn_fmt(c, "  DPAD UP=%d DOWN=%d LEFT=%d RIGHT=%d\n",
+             st->dpad_up, st->dpad_down, st->dpad_left, st->dpad_right);
+    conn_fmt(c, "  LX=%04X LY=%04X RX=%04X RY=%04X L2=%d R2=%d\n",
+             st->lx, st->ly, st->rx, st->ry, st->l2, st->r2);
+    conn_fmt(c, "  raw=");
+    for (int i = 0; i < st->raw_len; i++) conn_fmt(c, "%02x", st->raw[i]);
+    conn_fmt(c, "\n");
+}
+
+static void handle_usb_btn(conn_t *c, const char *args) {
+    unsigned vid, pid; u8 ep; int count, force_hid;
+    usb_btn_parse_args(args, &vid, &pid, &ep, &count, &force_hid);
+    conn_fmt(c, "OK USB_BTN vid=%04x pid=%04x ep=0x%02x count=%d\n", vid, pid, ep, count);
+    for (int i = 0; i < count; i++) {
+        usb_btn_state_t st;
+        int r = usb_btn_read_once(vid, pid, ep, force_hid, &st);
+        if (r == -2) {
+            conn_fmt(c, "  [%d] timeout (mando desconectado)\n", i);
+            log_printf("usb", "USB_BTN %04x:%04x timeout", vid, pid);
+            break;
+        }
+        if (r == -3 || r == -4) {
+            conn_fmt(c, "  [%d] error %s=%d hs=%d\n", i,
+                     r == -3 ? "async_err" : "read_err", st.err, st.hs_ret);
+            log_printf("err", "USB_BTN %04x:%04x %s=%d hs=%d", vid, pid,
+                       r == -3 ? "async_err" : "read_err", st.err, st.hs_ret);
+            break;
+        }
+        if (r < 0) {
+            conn_fmt(c, "  [%d] error device not found\n", i);
+            log_printf("err", "USB_BTN device not found %04x:%04x", vid, pid);
+            break;
+        }
+        g_btn_state = st;
+        g_btn_have = 1;
+        conn_fmt(c, "  [%d] ", i);
+        usb_btn_print_text(c, vid, pid, ep, &st);
+        log_printf("usb", "USB_BTN %04x:%04x home=%d A=%d B=%d X=%d Y=%d L1=%d R1=%d START=%d BACK=%d",
+                   vid, pid, st.home, st.a, st.b, st.x, st.y, st.l1, st.r1, st.start, st.back);
+        if (st.home != g_last_home) {
+            log_printf("usb", "HOME %s", st.home ? "DOWN" : "UP");
+            g_last_home = st.home;
+        }
+    }
+    conn_reply(c, "END\n");
 }
 
 static void handle_wpad_status(conn_t *c)
@@ -1050,7 +1566,7 @@ static void run_dol_now(FILE *f) {
 
 static void shutdown_for_launch(void) {
     /* Cerrar red/USB/FS antes de saltar a otra app */
-    if (g_mon_fd >= 0) { USB_CloseDevice(&g_mon_fd); g_mon_fd = -1; }
+    if (g_mon_fd != -1) { USB_CloseDevice(&g_mon_fd); g_mon_fd = -1; }
     USB_Deinitialize();
     ISFS_Deinitialize();
     net_deinit();
@@ -1091,22 +1607,39 @@ static void handle_tmd(conn_t *c, u64 tid) {
     conn_reply(c, "END\n");
 }
 
+static int collect_titles(u64 **out, u32 *cnt) {
+    u32 c = 0;
+    s32 ret = ES_GetNumTitles(&c);
+    if (ret < 0) return (int)ret;
+    *cnt = c;
+    if (c == 0) { *out = NULL; return 0; }
+    u64 *t = (u64 *)memalign(32, c * sizeof(u64));
+    if (!t) return -1;
+    ret = ES_GetTitles(t, c);
+    if (ret < 0) { free(t); return (int)ret; }
+    *out = t;
+    return 0;
+}
+
+static void handle_current_title(conn_t *c) {
+    u64 tid = 0;
+    s32 ret = ES_GetTitleID(&tid);
+    if (ret < 0) {
+        tid = 0;
+        log_printf("err", "ES_GetTitleID: %d", (int)ret);
+    } else {
+        log_printf("title", "CURRENT_TITLE %016llx", (unsigned long long)tid);
+    }
+    conn_reply(c, "OK %016llx\n", (unsigned long long)tid);
+}
+
 static void handle_titles(conn_t *c) {
+    u64 *titles = NULL;
     u32 cnt = 0;
-    s32 ret = ES_GetNumTitles(&cnt);
-    if (ret < 0) {
-        conn_reply(c, "ERR ES_GetNumTitles: %d\n", ret);
-        return;
-    }
-    u64 *titles = (u64 *)memalign(32, cnt * sizeof(u64));
-    if (!titles) {
-        conn_reply(c, "ERR oom\n");
-        return;
-    }
-    ret = ES_GetTitles(titles, cnt);
-    if (ret < 0) {
-        free(titles);
-        conn_reply(c, "ERR ES_GetTitles: %d\n", ret);
+    int r = collect_titles(&titles, &cnt);
+    if (r < 0) {
+        conn_reply(c, "ERR ES_GetTitles: %d\n", r);
+        if (titles) free(titles);
         return;
     }
     conn_fmt(c, "OK %u\n", cnt);
@@ -1115,6 +1648,184 @@ static void handle_titles(conn_t *c) {
     }
     free(titles);
     conn_reply(c, "END\n");
+}
+
+/* JSON: /api/titles */
+static void handle_titles_json(conn_t *c) {
+    u64 *titles = NULL;
+    u32 cnt = 0;
+    int r = collect_titles(&titles, &cnt);
+    http_begin(c, 200, "application/json");
+    if (r < 0) {
+        conn_fmt(c, "{\"error\":\"ES_GetTitles %d\"}", r);
+    } else {
+        conn_fmt(c, "{\"count\":%u,\"titles\":[", cnt);
+        for (u32 i = 0; i < cnt; i++) {
+            if (i) conn_fmt(c, ",");
+            conn_fmt(c, "\"%016llx\"", (unsigned long long)titles[i]);
+        }
+        conn_fmt(c, "]}");
+        free(titles);
+    }
+    conn_flush(c);
+}
+
+/* ============ HTTP embebido en el puerto 7331 (detección por primera línea) ============ */
+
+static void json_write_string(conn_t *c, const char *s) {
+    conn_write(c, "\"", 1);
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '"' || ch == '\\') {
+            char esc[2] = {'\\', (char)ch}; conn_write(c, esc, 2);
+        } else if (ch == '\n') { conn_write(c, "\\n", 2); }
+        else if (ch == '\r') { conn_write(c, "\\r", 2); }
+        else if (ch == '\t') { conn_write(c, "\\t", 2); }
+        else if (ch < 0x20) {
+            char esc[8];
+            snprintf(esc, sizeof(esc), "\\u%04x", ch);
+            conn_write(c, esc, 6);
+        } else {
+            conn_write(c, s, 1);
+        }
+    }
+    conn_write(c, "\"", 1);
+}
+
+static void http_begin(conn_t *c, int status, const char *ctype) {
+    conn_fmt(c, "HTTP/1.1 %d OK\r\n", status);
+    conn_fmt(c, "Content-Type: %s\r\n", ctype);
+    conn_fmt(c, "Connection: close\r\n");
+    conn_fmt(c, "\r\n");
+}
+
+static int is_http_request(const char *line) {
+    /* CLI commands also start with GET/PUT; HTTP is identified by "HTTP/" */
+    if (!strstr(line, "HTTP/"))
+        return 0;
+    return strncmp(line, "GET ", 4) == 0 ||
+           strncmp(line, "POST ", 5) == 0 ||
+           strncmp(line, "HEAD ", 5) == 0;
+}
+
+static const char *http_path(const char *line) {
+    static char path[128];
+    const char *p = line;
+    while (*p && *p != ' ') p++;
+    while (*p == ' ') p++;
+    const char *start = p;
+    while (*p && *p != ' ' && *p != '\r' && *p != '\n') p++;
+    size_t len = (size_t)(p - start);
+    if (len >= sizeof(path)) len = sizeof(path) - 1;
+    memcpy(path, start, len);
+    path[len] = '\0';
+    return path;
+}
+
+static void handle_api_status(conn_t *c) {
+    uint32_t ahbprot = (*(volatile uint32_t *)0xcd800064);
+    s32 ios_ver = IOS_GetVersion();
+    s32 ios_rev = IOS_GetRevision();
+    uint32_t mem1 = SYS_GetArena1Size();
+    uint32_t mem2 = SYS_GetArena2Size();
+    http_begin(c, 200, "application/json");
+    conn_fmt(c, "{\"ios\":%d,\"rev\":%d,\"ahbprot\":\"0x%08x\",\"mem1_free\":%u,\"mem2_free\":%u,\"version\":\"%s\"}",
+             ios_ver, ios_rev, ahbprot, mem1, mem2, WIIDS_VERSION);
+    conn_flush(c);
+}
+
+static void handle_api_log(conn_t *c) {
+    int start = (g_log_head + LOG_MAX - g_log_count) % LOG_MAX;
+    http_begin(c, 200, "application/json");
+    conn_fmt(c, "{\"count\":%d,\"entries\":[", g_log_count);
+    for (int i = 0; i < g_log_count; i++) {
+        int idx = (start + i) % LOG_MAX;
+        if (i) conn_fmt(c, ",");
+        conn_fmt(c, "{\"tick\":%llu,\"msg\":", (unsigned long long)g_log[idx].tick);
+        json_write_string(c, g_log[idx].msg);
+        conn_fmt(c, "}");
+    }
+    conn_fmt(c, "]}");
+    conn_flush(c);
+}
+
+static void handle_api_usb(conn_t *c) {
+    http_begin(c, 200, "application/json");
+    if (!g_btn_have) {
+        conn_fmt(c, "{\"ok\":0,\"message\":\"no USB_BTN leído aún\"}");
+    } else {
+        usb_btn_write_json(c, &g_btn_state);
+    }
+    conn_flush(c);
+}
+
+static void handle_api_btn(conn_t *c) {
+    usb_btn_state_t st;
+    int r = usb_btn_read_once(0x2345, 0xe02f, 0x81, 0, &st);
+    http_begin(c, 200, "application/json");
+    if (r == -2) {
+        conn_fmt(c, "{\"ok\":0,\"error\":\"timeout\"}");
+    } else if (r == -3 || r == -4) {
+        conn_fmt(c, "{\"ok\":0,\"error\":\"%s\",\"ret\":%d,\"hs\":%d}",
+                 r == -3 ? "async_err" : "read_err", st.err, st.hs_ret);
+    } else if (r < 0) {
+        conn_fmt(c, "{\"ok\":0,\"error\":\"device not found\"}");
+    } else {
+        g_btn_state = st; g_btn_have = 1;
+        usb_btn_write_json(c, &st);
+    }
+    conn_flush(c);
+}
+
+static void handle_http_root(conn_t *c) {
+    http_begin(c, 200, "text/html");
+    static const char html[] =
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Wii Debug Server 0.10.3</title>"
+        "<style>*{box-sizing:border-box}body{font-family:sans-serif;background:#161616;color:#eee;margin:0;padding:1em}h1{font-size:1.2em;margin:0 0 0.5em}"
+        ".card{background:#222;border:1px solid #3d3d3d;padding:1em;margin:0.6em 0;border-radius:8px}"
+        "button{background:#0a84ff;border:none;color:#fff;padding:0.5em 0.9em;border-radius:4px;cursor:pointer;font-size:0.9em}"
+        "button:hover{background:#22a1ff}button.secondary{background:#444}button.secondary:hover{background:#555}"
+        ".row{display:flex;gap:0.5em;flex-wrap:wrap;margin:0.4em 0}pre{background:#000;padding:0.7em;border-radius:4px;overflow:auto;max-height:300px}"
+        ".ok{color:#0f0}.err{color:#f55}.mono{font-family:monospace;font-size:0.85em}#home{font-size:1.5em;font-weight:bold}</style>"
+        "</head><body>"
+        "<h1>Wii Debug Server <span class=\"mono\">v0.10.3</span></h1>"
+        "<div class=\"card\"><h3>Estado (IOS/memoria)</h3>"
+        "<div class=\"row\"><button onclick=\"load('status')\">Refrescar estado</button>"
+        "<button class=\"secondary\" onclick=\"load('btn')\">Leer botones USB (HOME)</button></div>"
+        "<pre id=\"status\" class=\"mono\">cargando...</pre>"
+        "<div id=\"btnh\"><div id=\"home\" class=\"mono\">HOME: --</div></div>"
+        "<pre id=\"btn\" class=\"mono\">...</pre></div>"
+        "<div class=\"card\"><h3>Log de eventos (RAM)</h3>"
+        "<div class=\"row\"><button onclick=\"load('log')\">Refrescar log</button></div>"
+        "<pre id=\"log\" class=\"mono\">...</pre></div>"
+        "<div class=\"card\"><h3>Títulos instalados</h3>"
+        "<div class=\"row\"><button onclick=\"load('titles')\">Refrescar títulos</button></div>"
+        "<pre id=\"titles\" class=\"mono\">...</pre></div>"
+        "<script>function load(e){fetch('/api/'+e).then(r=>r.json()).then(d=>{var el=document.getElementById(e);if(el)el.textContent=JSON.stringify(d,null,2); if(e==='btn'){var h=document.getElementById('home');if(d.ok){h.textContent='HOME: '+(d.home?'PRESIONADO':'arriba');h.className=d.home?'ok':'err';}else h.textContent='HOME: error';}}).catch(err=>{var el=document.getElementById(e);if(el)el.textContent='Error: '+err;});} load('status');setInterval(function(){load('status');},2000);</script>"
+        "</body></html>";
+    conn_write(c, html, strlen(html));
+    conn_flush(c);
+}
+
+static void handle_http(conn_t *c, const char *line) {
+    const char *path = http_path(line);
+    if (strcmp(path, "/") == 0) {
+        handle_http_root(c);
+    } else if (strcmp(path, "/api/status") == 0) {
+        handle_api_status(c);
+    } else if (strcmp(path, "/api/log") == 0) {
+        handle_api_log(c);
+    } else if (strcmp(path, "/api/titles") == 0) {
+        handle_titles_json(c);
+    } else if (strcmp(path, "/api/usb") == 0) {
+        handle_api_usb(c);
+    } else if (strcmp(path, "/api/btn") == 0) {
+        handle_api_btn(c);
+    } else {
+        http_begin(c, 404, "text/plain");
+        conn_write(c, "404 not found\r\n", 15);
+        conn_flush(c);
+    }
 }
 
 static int serve_client(s32 client, s32 srv) {
@@ -1127,6 +1838,13 @@ static int serve_client(s32 client, s32 srv) {
     /* Allow up to 60s idle between commands in shell/batch sessions */
     while (conn_read_line(&c, line, sizeof(line), 60000) >= 0) {
         if (line[0] == '\0') continue;
+        log_printf("cmd", "%s", line);
+
+        /* Detección HTTP/CLI por primera línea: si es HTTP, se responde HTTP y se cierra. */
+        if (is_http_request(line)) {
+            handle_http(&c, line);
+            break;
+        }
 
         if (strcmp(line, "PING") == 0) {
             conn_reply(&c, "PONG\n");
@@ -1135,6 +1853,8 @@ static int serve_client(s32 client, s32 srv) {
                 "OK commands\n"
                 "PING                      - responde PONG (conectividad)\n"
                 "INFO                      - info de IOS y memoria\n"
+                "LOG_DUMP                  - volcar registro de eventos en RAM\n"
+                "LOG_CLEAR                 - limpiar registro de eventos\n"
                 "LS <path>                 - lista directorio SD/USB (ej: LS sd:/)\n"
                 "GET <path>                - descarga archivo\n"
                 "PUT <size> <path>         - recibe <size> bytes y guarda en <path>\n"
@@ -1147,14 +1867,19 @@ static int serve_client(s32 client, s32 srv) {
                 "MEM_WRITE <hex_addr> <len>- escribe memoria (len bytes siguen)\n"
                 "POKE32 <hex_addr> <val>   - escribe u32\n"
                 "TITLES                    - lista títulos instalados\n"
+                "CURRENT_TITLE / TITLE_CURRENT - ID del título actual (ES_GetTitleID)\n"
                 "USB_SCAN                  - escanea dispositivos USB HID/VEN\n"
                 "USB_HID_DESC              - descriptors HID\n"
                 "USB_READ <cls> <vid> <pid> <ep> <len> <count> - lee interrupt IN\n"
                 "USB_READ_ID <vid> <pid> <ep> <len> <count>   - lee por vid/pid\n"
                 "USB_READ_ALL <vid> <pid> <ep> <len> <count>  - lee todos los devs\n"
+                "USB_BTN [vid] [pid] [ep] [count] [hid]      - decodera botones mando USB (G5 Pro XInput, default 2345:e02f ep 0x81)\n"
                 "USB_WRITE <vid> <pid> <ep> <hex...>           - escribe interrupt OUT\n"
+                "USB_WRITE_ID <dev_id> <ep> <hex...>          - escribe interrupt OUT por dev_id\n"
+                "RC_LED [vid] [pid] [patron]                  - enciende LEDs del Rock Candy\n"
+                "RC_TEST [count]           - test Rock Candy: LED + lectura XInput\n"
                 "WPAD_STATUS               - estado WPAD (probe/type/held/down)\n"
-                "MONITOR ON|OFF            - activa/desactiva captura en vivo del mando (libera el USB al apagar)\n"
+                "MONITOR ON|OFF            - captura en vivo del Rock Candy (libera USB al apagar)\n"
                 "TMD <title_id_hex>        - muestra TMD (ej: 00000001000000fc)\n"
                 "LAUNCH <title_id_hex>     - lanza título (ej. 000100014C554C5A)\n"
                 "LAUNCH_DOL <path>         - lanza un .dol (ej. sd:/apps/usbloader_gx/boot.dol)\n"
@@ -1166,6 +1891,7 @@ static int serve_client(s32 client, s32 srv) {
                 "REBOOT / POWEROFF / MENU  - reinicia/apaga/menu sistema\n"
                 "EXIT                      - sale al loader (HBC)\n"
                 "QUIT                      - cierra sesión cliente\n"
+                "HTTP                      - puerto 7331 también sirve HTTP (/api/status,/api/log,/api/titles,/api/usb,/api/btn,/)\n"
                 "END\n");
         } else if (strcmp(line, "INFO") == 0) {
             handle_info(&c);
@@ -1215,6 +1941,11 @@ static int serve_client(s32 client, s32 srv) {
             }
         } else if (strcmp(line, "TITLES") == 0) {
             handle_titles(&c);
+        } else if (strcmp(line, "CURRENT_TITLE") == 0 || strcmp(line, "TITLE_CURRENT") == 0) {
+            handle_current_title(&c);
+        } else if (strcmp(line, "USB_BTN") == 0 || strncmp(line, "USB_BTN ", 8) == 0) {
+            const char *args = (strncmp(line, "USB_BTN ", 8) == 0) ? (line + 8) : "";
+            handle_usb_btn(&c, args);
         } else if (strcmp(line, "USB_SCAN") == 0) {
             handle_usb_scan(&c);
         } else if (strcmp(line, "USB_HID_DESC") == 0) {
@@ -1227,7 +1958,10 @@ static int serve_client(s32 client, s32 srv) {
             handle_usb_read_all(&c, line + 13);
         } else if (strncmp(line, "USB_READ_RID ", 13) == 0) {
             handle_usb_read_rid(&c, line + 13);
-        } else if (strncmp(line, "USB_WRITE ", 10) == 0) {
+        } else if (strncmp(line, "RC_LED", 6) == 0) handle_rc_led(&c, line + 6);
+        else if (strncmp(line, "RC_TEST", 7) == 0) handle_rc_test(&c, line + 7);
+        else if (strncmp(line, "USB_WRITE_ID ", 13) == 0) handle_usb_write_id(&c, line + 13);
+        else if (strncmp(line, "USB_WRITE ", 10) == 0) {
             handle_usb_write(&c, line + 10);
         } else if (strcmp(line, "WPAD_STATUS") == 0) {
             handle_wpad_status(&c);
@@ -1354,6 +2088,11 @@ static int serve_client(s32 client, s32 srv) {
         } else if (strcmp(line, "QUIT") == 0) {
             conn_reply(&c, "BYE\n");
             break;
+        } else if (strcmp(line, "LOG_DUMP") == 0) {
+            log_dump(&c);
+        } else if (strcmp(line, "LOG_CLEAR") == 0) {
+            log_clear();
+            conn_reply(&c, "OK log cleared\n");
         } else {
             conn_reply(&c, "ERR unknown command\n");
         }
@@ -1370,7 +2109,7 @@ int main(int argc, char **argv) {
     WPAD_Init();
     PAD_Init();
 
-    printf("\x1b[2;0H=== Wii Debug Server v0.9.2 (IOS252) ===\n");
+    printf("\x1b[2;0H=== Wii Debug Server v0.10.3 (IOS252) ===\n");
     printf("Comandos: HELP por TCP puerto %d\n", SERVER_PORT);
     printf("Inicializando FAT (SD/USB)... ");
     printf(fatInitDefault() ? "OK\n" : "FALLO\n");
@@ -1429,7 +2168,7 @@ int main(int argc, char **argv) {
     char client_ip[32] = "-";
     while (!g_exit_requested) {
         check_home_button();
-        printf("\x1b[4;0H[ESTADO] Servidor v0.9.2 listo (IOS252) %-24s", "");
+        printf("\x1b[4;0H[ESTADO] Servidor v0.10.3 listo (IOS252) %-24s", "");
         if (client_connected)
             printf("\x1b[5;0H[CLIENTE] \x1b[32mCONECTADO\x1b[37m    IP: %-16s      ", client_ip);
         else
@@ -1448,9 +2187,11 @@ int main(int argc, char **argv) {
                 client_ip[sizeof(client_ip)-1] = 0;
                 client_connected = 1;
                 printf("\x1b[5;0H[CLIENTE] \x1b[32mCONECTADO\x1b[37m    IP: %-16s      ", client_ip);
+                log_printf("net", "accept from %s", client_ip);
                 int keep = serve_client(cli, srv);
                 if (!keep) return 0;
                 net_close(cli);
+                log_printf("net", "close %s", client_ip);
                 client_connected = 0;
                 printf("\x1b[5;0H[CLIENTE] \x1b[31mDESCONECTADO\x1b[37m IP: %-16s      ", "-");
             }

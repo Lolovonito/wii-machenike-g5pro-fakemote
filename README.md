@@ -1,126 +1,125 @@
 # Wii + Machenike G5 Pro (Fakemote / Nintendont)
 
-Proyecto para hacer funcionar el control **Machenike G5 Pro** (dongle 2.4G USB, `VID:PID 2345:E02F`) al 100% en una Nintendo Wii, tanto en **juegos de Wii** (vía Fakemote/cIOS) como en **juegos de GameCube** (vía Nintendont). Incluye driver, configs, debug server y documentación completa de diagnóstico.
+Proyecto para usar el control **Machenike G5 Pro** (dongle 2.4G USB, `VID:PID 2345:E02F`) en una Nintendo Wii: juegos de Wii vía **Fakemote/cIOS 252**, juegos de GameCube vía **Nintendont**, y diagnóstico por red con **Wii Debug Server**.
 
-> **Estado real (Versión Definitiva Funcional):** Funcional al 100% en **juegos de Wii** (vía cIOS 252 + Fakemote), **menú de USB Loader GX** y **juegos de GameCube (Nintendont)**. Mapeo de botones verificado botón por botón y soporte de cambio de modo (`-` + `+`).
+## Estado real (2026-12-20)
 
-## Resumen ejecutivo
+- **Dragon Ball Z: Budokai Tenkaichi 3 (`RDSE70`)**: el G5 se detecta como Classic Controller y aparece **un solo jugador** (corregido el doble Wiimote del build anterior). Hay un crash menor a media partida aún sin diagnosticar.
+- **GameCube (Nintendont)** y **menú de USB Loader GX**: funcionan.
+- **Pendiente 1 — Kirby's Dream Collection (`S72E01`)**: ningún botón responde. El override automático a Wiimote lateral (`WIIMOTE_EXT_NONE` + `sideways=true`) todavía no funciona en el juego; falta diagnosticar.
+- **Pendiente 2 — GC + G5 simultáneos**: ambos controles manejan al jugador 1 en Tenkaichi 3 y en USB Loader GX. Se busca que cada control sea un jugador independiente.
+- **Pendiente 3 — Smash Bros Brawl (`RSBE01`)**: error de "insertar disco" sin diagnosticar.
+- **Star Fox 64 (WAD/VC)**: no pasa por cIOS 252/Fakemote; depende del modo del control.
 
-| Área | Estado | Nota |
-|---|---|---|
-| Detección USB del dongle (`2345:E02F`) | OK | Visible en USB Loader GX y por `wii-cli usb-scan`. |
-| GameCube (Nintendont) | OK confirmado | Usa `.ini` directo (`sd:/controllers/`). |
-| Menú USB Loader GX | OK confirmado | USB HID del loader detecta el mando. |
-| Juegos Wii (Fakemote + cIOS 252) | **OK Funcional** | Módulo `FAKEMOTE.app` compilado y mapeado en `ciosmaps.xml`. |
-| Smash Bros Brawl (Wii) | **OK Funcional** | Configurado con `ios=252`, `autoios=1`, `BlockIOSReload=3` y `DMLNoDisc2=1`. |
-| Star Fox 64 (WAD/VC/N64) | No usa Fakemote/cIOS 252 | VC/N64 no pasa por cIOS 252; depende del modo del control, no de este driver. |
+### Builds vigentes
 
-## Hardware / entorno
+| Artefacto | SHA-256 | Tamaño | Notas |
+|---|---|---|---|
+| `FAKEMOTE.app` | `eb78023d8528d5bcc22c7ef5a7750fa6ac1c3cfa1e9cb5d3e7c1fb1c2aaa35f2` | 34,308 B, 5 PHDR | Filtro `if#2`, mapeo XInput real, overrides Kirby/Tenkaichi 3, HOME en Classic. |
+| `wii-debug-server` 0.10.3 | `2701cb76084f5929dc19995d96a89b56876c34e9d01de9f4704ebc8c794fa76c` | 540,448 B | DOL en `wii-debug-server/` y `sd-ready/apps/wii-debug-server/boot.dol`. |
+| Original en `~/Descargas/FAKEMOTE.app` | `aacbcf401d47332cf8d423aa14356967643f6f0f1a12124c2c4a27107c7244c2` | 31,440 B | Intacto; no modificar. |
 
-- Consola Wii, IP LAN observada: `192.168.1.109`.
-- Debug server TCP puerto `7331` (`wii-cli`: `/home/ada/Proyectos/wii-tools/bin/wii-cli`).
-- cIOS objetivo: **d2x-v11-beta3, base 58, slot 252, revisión 65535**.
-- Dongle (modo reportado): `VID=2345 PID=E02F` (Machenike G5 Pro 2.4G). También se contempló `2345:E02E` / `0079:181C`.
-- SD lista para copiar: `sd-ready/`.
+Copias del build actual de `FAKEMOTE.app`: `sd-ready/apps/d2x-cios-installer/d2x-v11-beta3/FAKEMOTE.app` y `d2x-g5pro/d2x-v11-beta3/FAKEMOTE.app`.
 
-## Hallazgo raíz (el que hizo funcionar el mando)
+## Mapeo correcto verificado
 
-El dongle `2345:E02F` expone varias interfaces HID/USB:
+Fuente de verdad única: **`docs/MAPEO_CORRECTO_G5PRO_WII.md`** (verificada botón por botón el 2026-12-19).
 
-- **if#0**: vendor `ff/5d/01` (EP 0x81/0x01) — XInput-like/vendor.
-- **if#1**: HID `03/01/02` (EP 0x82) — **teclado/ratón** (reports 2/5/6).
-- **if#2**: HID `03/01/00` (EP 0x83) — **GAMEPAD real** (report ID `0x04`, 32 bytes). 
+Reporte XInput real del dongle `2345:E02F` (`00 14`, 20 bytes, **sin handshake**):
 
-La lectura `04 11 07 ...` que parecía venir de EP 0x82 en realidad salía del **gamepad if#2** (en USB HID de Wii el endpoint se maneja por interfaz; lecturas/escaneo pueden confundir si se adjunta la interfaz equivocada). El driver/backend estaba adjuntando/leyendo la interfaz equivocada.
+| Byte(s) | Campo |
+|---|---|
+| 2 | D-pad (`0x01` arriba, `0x02` abajo, `0x04` izq, `0x08` der), START (`0x10`), BACK (`0x20`), L3 (`0x40`), R3 (`0x80`) |
+| 3 | L1 (`0x01`), R1 (`0x02`), HOME (`0x04`), B (`0x10`), A (`0x20`), Y (`0x40`), X (`0x80`) — A/B y X/Y invertidos respecto a XInput estándar (layout tipo Switch) |
+| 4–5 | Gatillos analógicos L2 y R2 (`0x00–0xFF`) |
+| 6–13 | Sticks LX, LY, RX, RY (`s16 LE`; derecha/arriba positivos) |
+| 14–19 | Cola no usada (`04 11 07 80 80 80` en reposo) |
 
-### Corrección aplicada
+- El handshake XInput `{01,03,06}` al EP OUT `0x01` devuelve `-5` y deja las lecturas IN en `-5`: **no usarlo**.
+- En el driver EGC los botones físicos se mapean a posiciones EGC: A físico→SOUTH, B→EAST, X→WEST, Y→NORTH; HOME→GUIDE; gatillos >64→LEFT/RIGHT_PADDLE1.
+- El modo HID `0x04` (32 bytes) queda solo como fallback histórico en el driver y en los `.ini` de Nintendont.
 
-1. **`embedded-game-controller/backends/ogc.c`**: para `2345:E02F` se adjunta la **interfaz HID 2** (gamepad) y no la 1 (ratón). Se mantiene el filtro de if#0 para E02E.
-2. **`embedded-game-controller/usb_drivers/machenike_g5pro.c`**: parsea **report HID `0x04`** (32 bytes) con ejes y botones; no usa handshake XInput para esta ruta.
-3. **`sd-ready/controllers/2345_E02E.ini` y `2345_E02F.ini`**: perfiles Nintendont con `Polltype=1`, `DPAD=1`, `DigitalLR=1`, `MultiIn=1`, `MultiInValue=04` y mapeo por bytes del report `0x04`.
-4. **`usbloader_gx_cfg/GXGlobal.cfg` / `GXGameSettings.cfg`**: `LoaderIOS=252`, `cios=252`, `NINUSBHID=1`; **`autoios=1` (CUSTOM, no AUTO)**.
+## Hallazgo del dongle compuesto y fix de "2 Wiimotes"
 
-## Mapeo del report HID 0x04 (gamepad E02F, 32 bytes)
+El dongle `2345:E02F` expone tres interfaces:
 
-Layout confirmado por capturas (DeepSeek Harness + pruebas):
+- **if#0**: vendor `ff/5d/01` (EP 0x81/0x01), visible en `/dev/usb/ven`.
+- **if#1**: HID `03/01/02` (EP 0x82), teclado/ratón.
+- **if#2**: HID `03/01/00` (EP 0x83), **gamepad real** (reporte XInput `00 14`).
 
-```
-byte 0: 0x04 (Report ID)
-byte 1: 0x11
-byte 2: 0x07
-byte 3: LX (0x00 izq .. 0x80 centro .. 0xFF der)
-byte 4: LY (0x00 arr .. 0x80 centro .. 0xFF aba)
-byte 5: RX
-byte 6: RY
-byte 7: botones cara  (bit0=A, bit1=B, bit2=X, bit3=Y)
-byte 8: botones       (bit3=START, bit4=L1, bit5=L2, bit6=HOME, bit7=R1)
-byte 9: botones       (bit0=L3, bit1=R3, bit4=BACK, bit5=R2; otros observados)
-```
+`/dev/usb/hid` de cIOS presenta cada interfaz como un dispositivo distinto. El backend `fakemote/embedded-game-controller/embedded-game-controller/backends/ogc.c` ahora adjunta en HID solo `if#2` para `2345:E02F` (y `if#0` para `2345:E02E`), evitando crear dos `input_device`/fake Wiimotes. El worker VEN sigue aceptando solo Rock Candy (`0x0E6F:0x011F`).
 
-Mapeo Nintendont (ejemplo `2345_E02F.ini`):
-- A=`7,01` B=`7,02` X=`7,04` Y=`7,08`
-- L=`8,10` R=`8,80` Z(R2)=`8,20` L2=`8,20` (según preferencia)
-- Start=`8,08` Back/Minus=`9,10` Home/Power=`8,40`
-- Sticks: `StickX=3 StickY=4 CStickX=5 CStickY=6`
+## Configuración
 
-> Nota: el mapeo exacto de L2/R2/L3/R3 puede ajustarse fino con capturas reales; la base funcional (caras, sticks, start/home/shoulders) está confirmada.
+### Nintendont
 
-## Configuración USB Loader GX (importante)
+Perfiles en `sd-ready/controllers/2345_E02E.ini` y `sd-ready/controllers/2345_E02F.ini` (reporte HID `0x04`, modo alterno; `Polltype=1`, `DPAD=0`, `DigitalLR=1`, `MultiIn=1`, `MultiInValue=04`).
 
-En USB Loader GX:
-- `GAME_IOS_AUTO = 0`
-- `GAME_IOS_CUSTOM = 1`
+### USB Loader GX
 
-Por eso **`autoios` debe ser `1` (CUSTOM)**. Poner `0` activa AUTO y el loader puede elegir otro cIOS por juego (p. ej. base 56 para Smash) que **no tiene FAKEMOTE**, aunque el menú use 252. Esto explicaba el síntoma “funciona en menú / no en juego”.
+Configs canónicas en `sd-ready/apps/usbloader_gx/`:
 
-Config aplicada:
-- `GXGlobal.cfg`: `LoaderIOS=252`, `cios=252`, `autoios=1`, `BlockIOSReload=2` (Auto), `NINUSBHID=1`.
-- `GXGameSettings.cfg` (S72E01/RSBE01): `ios:252; autoios:1; iosreloadblock:1; vipatch:1; patchFix480p:1; ocarina:0` (RSBE01).
+- `GXGlobal.cfg`: `LoaderIOS=252`, `cios=252`, **`autoios=1` (CUSTOM)**, `BlockIOSReload=2`, `NINUSBHID=1`.
+- `GXGameSettings.cfg`: `ios:252; autoios:1; iosreloadblock:1; vipatch:1; patchFix480p:1; NINUSBHID:1` para `S72E01`, `RSBE01`, `SM2E01`, `SUKE01`, `RMKW01` y `RDSE70`/`RDSPAF`/`RDSJAF`, entre otros.
 
-## Pasos pendientes en consola
+**Regla crítica:** en USB Loader GX `autoios=0` significa AUTO y `1` significa CUSTOM. Con AUTO el loader puede elegir un cIOS sin FAKEMOTE (p. ej. base 56 para Smash) y el mando no funciona en el juego aunque sí en el menú.
 
-1. **Reinstalar cIOS 252** (paso manual, no automatizable desde aquí):
-   - Homebrew Channel → **d2x cIOS Installer**.
-   - Base **58**, cIOS **d2x-v11-beta3**, slot **252**, revisión **65535**.
-   - Instalar (usa `sd:/apps/d2x-cios-installer/d2x-v11-beta3/FAKEMOTE.app`, ya actualizado).
-2. Abrir USB Loader GX y lanzar juego de Wii con **IOS 252 + Auto IOS = Custom** (`iosreloadblock=1`).
-3. Probar botones/sticks en juego. Si algo falla, abrir **Wii Debug Server** (HBC, IOS252) y ver `[TEST USB]` / usar `wii-cli`.
+### Overrides por Title ID (Fakemote)
 
-## Wii Debug Server (diagnóstico)
+En `fakemote/source/input_device.c`:
 
-- Fuente: `wii-debug-server/source/main.c` (v0.7.1, IOS252).
-- Pantalla: muestra estado; el monitor USB en vivo se quitó del loop principal por estabilidad (conflicto con FAKEMOTE/USB). Diagnóstico por red con `wii-cli`.
-- Comandos útiles: `ping`, `usb-scan`, `usb-hid-desc`, `usb-read`, `usb-read-all`, `wpad-status`, `tmd 00000001000000fc`, `ios-info`.
+- Kirby `S72E01`/`S72P01`/`S72J01` → `WIIMOTE_EXT_NONE` + `sideways=true` (Wiimote lateral).
+- Tenkaichi 3 `RDSE70`/`RDSPAF`/`RDSJAF` → `WIIMOTE_EXT_CLASSIC` + `sideways=false`.
+- En modo Classic se inyectan GUIDE y L3 como HOME del núcleo.
+- El combo BACK+START cicla extensiones (Nunchuk → Classic Wii U Pro → Classic → Wiimote lateral → Wiimote normal).
 
-Compilar (ejemplo):
+## Instalación en la Wii
+
+1. Copiar el contenido de `sd-ready/` a la raíz de la SD (o al menos `apps/d2x-cios-installer/d2x-v11-beta3/FAKEMOTE.app`, configs de USB Loader GX y `controllers/`).
+2. Homebrew Channel → **d2x cIOS Installer**: base **58**, **d2x-v11-beta3**, slot **252**, revisión **65535** → instalar. Cada vez que se cambia `FAKEMOTE.app` hay que reinstalar el cIOS manualmente.
+3. Abrir USB Loader GX con IOS 252 y **Auto IOS = Custom** (`autoios=1`).
+4. Para diagnóstico: abrir **Wii Debug Server** desde HBC (corre en IOS 252) y usar `./bin/wii-cli 192.168.1.109 info`.
+
+## Wii Debug Server (v0.10.3)
+
+- Fuente: `wii-debug-server/source/main.c`; DOL en `wii-debug-server/wii-debug-server.dol` y `sd-ready/apps/wii-debug-server/boot.dol`.
+- Red: puerto TCP `7331`; web/API en `http://192.168.1.109:7331/` (`/api/status`, `/api/log`, `/api/titles`, `/api/usb`, `/api/btn`).
+- Comandos: `HELP`, `INFO`, `CURRENT_TITLE`, `USB_SCAN`, `USB_BTN`, `USB_READ*`, `USB_WRITE*`, `LOG_DUMP`, `LOG_CLEAR`, `LS/GET/PUT/RM`, `NAND_LS/NAND_GET`, `TITLES`, `TMD`, `LAUNCH*`, `WPAD_STATUS`, etc.
+- `USB_BTN` decodifica el reporte XInput real (`00 14`, 20 bytes, sin handshake).
+- Al entrar a USB Loader GX o a un juego se recarga el IOS y el server se cierra; hay que reabrirlo desde HBC.
+
+Compilar:
+
 ```bash
 export DEVKITPRO=/opt/devkitpro DEVKITPPC=/opt/devkitpro/devkitPPC
 export PATH="$DEVKITPPC/bin:$DEVKITPRO/tools/bin:$PATH"
 make -C wii-debug-server
 ```
 
+Para compilar Fakemote se necesita `stripios` (hay una copia funcional en `bin/stripios`; instalar en `$DEVKITPRO/tools/bin` o usar el que corresponda) y CMake con devkitPPC; ver `fakemote/README.md`.
+
 ## Estructura del repo
 
-- `fakemote/` — submódulo/fuente Fakemote + `embedded-game-controller`.
-- `machenike-g5pro/` — notas, estado y copia de drivers usados.
-- `sd-ready/` — archivos listos para SD (configs/controllers/apps).
-- `usbloader_gx_cfg/` — configs de USB Loader GX.
-- `wii-debug-server/` — servidor de depuración.
-- `docs/CONTEXTO_COMPLETO.md` — contexto íntegro (esta sesión + sesión DeepSeek Harness).
-- `docs/SESION_DEEPSEEK_HARNESS.md` — resumen detallado de la sesión DSH revisada.
+- `fakemote/` — código fuente Fakemote + `embedded-game-controller` (vendorizado, incluye driver `machenike_g5pro.c` y backend `ogc.c`).
+- `sd-ready/` — archivos listos para copiar a la SD (apps, configs de USB Loader GX, perfiles de Nintendont).
+- `d2x-g5pro/` — paquete del instalador d2x con `FAKEMOTE.app`.
+- `wii-debug-server/` — servidor de depuración (fuente, DOL, README).
+- `wii-cli/` y `bin/wii-cli` — cliente CLI para el debug server.
+- `bin/stripios` — utilidad para compilar el módulo FAKEMOTE.
+- `docs/MAPEO_CORRECTO_G5PRO_WII.md` — mapeo canónico verificado.
+- `docs/CONTEXTO_COMPLETO.md` — contexto completo y bitácora del proyecto.
+- `machenike-g5pro/ESTADO_G5PRO_WII.md` — estado resumido y pasos en consola.
+- `backups/` — respaldos locales ignorados por git (no se suben).
 
-## Builds / hashes conocidos
+## Notas y seguridad
 
-- FAKEMOTE funcional (driver HID 0x04 if#2): `2aa9159a89ab70395c2289a5a7d19fec80ddb6684378c4813f344bf92e31c796` (31360 bytes).
-- FAKEMOTE previo en SD/cIOS (viejo): 31260/31264 bytes (no contiene el fix if#2/report 0x04 completo).
-- cIOS 252 TMD observado antes de reinstalar: `ios=252 ver=65535`.
+- No hay tokens ni credenciales en el repo; el remote local usa un PAT que no se versiona ni se expone.
+- `~/Descargas/FAKEMOTE.app` original debe permanecer intacto (`aacbcf40…`).
+- Antes de instalar un `FAKEMOTE.app` nuevo verificar **5 PHDR** (`readelf -h`) y tamaño ~31–35 KB.
+- En USB: lecturas de 32 bytes; `ret=-5` es timeout/error intermitente; nunca pedir 64 bytes.
+- `wii-cli put` puede fallar con `Resource temporarily unavailable (os error 11)`; reintentar o copiar por SD montada.
 
-## Seguridad / notas
+## Créditos
 
-- No subir tokens/credenciales. El token de DeepSeek Harness fue usado solo localmente para autenticar; no se guarda en el repo.
-- `wii-cli put` puede fallar con `Resource temporarily unavailable (os error 11)`; preferir copiar por SD montada cuando aplique.
-
-## Créditos / contexto
-
-- Fakemote / embedded-game-controller (upstream).
-- Diagnóstico y pruebas: sesión local OpenCode + sesión DeepSeek Harness (`session-f81c3d12-462b-4dc3-9d27-fc5dc7503a1b`, revisada desde `.dsh` local).
+- Fakemote y embedded-game-controller (upstream: xerpi / embedded-game-controller).
+- Diagnóstico y pruebas locales en consola Wii (OpenCode + sesión previa DeepSeek Harness).
