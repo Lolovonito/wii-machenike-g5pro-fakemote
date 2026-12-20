@@ -190,6 +190,8 @@ void input_device_handle_added(egc_input_device_t *device, void *userdata)
             /* ir_emu_modes[] index: direct (touchpad) or relative (analog stick) */
             input_devices[i].ir_emu_mode_idx =
                 (device->desc->num_touch_points > 0) ? 0 : 1;
+            /* Start with the pointer centered instead of at the minimum corner */
+            bm_ir_emulation_state_reset(&input_devices[i].ir_emu_state);
 
             if (has_button(device, EGC_GAMEPAD_BUTTON_BACK) &&
                 has_button(device, EGC_GAMEPAD_BUTTON_START)) {
@@ -286,20 +288,27 @@ void input_device_release_wiimote(input_device_t *input_device)
 static u64 current_title_id(void)
 {
     static u64 title ATTRIBUTE_ALIGN(32);
+    static u64 last_title_id;
     static ioctlv vec ATTRIBUTE_ALIGN(32);
     s32 fd = os_open("/dev/es", IOS_OPEN_READ);
 
     if (fd < 0)
         fd = os_open("/dev/es", IOS_OPEN_RW);
     if (fd < 0)
-        return 0;
+        return last_title_id;
 
     vec.data = &title;
     vec.len = sizeof(title);
     title = 0;
     s32 ret = os_ioctlv(fd, 0x20, 0, 1, &vec); /* ES_GetTitleID */
     os_close(fd);
-    return (ret >= 0) ? title : 0;
+    if (ret < 0)
+        return last_title_id;
+    /* A successful read with no title (homebrew) clears the cached ID, while
+     * a failed read keeps the last valid one so the per-title override is not
+     * lost during the loader -> game transition. */
+    last_title_id = title;
+    return last_title_id;
 }
 
 int input_device_resume(input_device_t *input_device)
@@ -349,7 +358,8 @@ static void map_wiimote_sideways(u32 buttons, const s16 *axes, u16 *out)
         mapped |= WIIMOTE_BUTTON_ONE;
     if (buttons & BIT(EGC_GAMEPAD_BUTTON_WEST))
         mapped |= WIIMOTE_BUTTON_TWO;
-    if (buttons & BIT(EGC_GAMEPAD_BUTTON_LEFT_SHOULDER))
+    if (buttons & (BIT(EGC_GAMEPAD_BUTTON_LEFT_SHOULDER) |
+                   BIT(EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER)))
         mapped |= WIIMOTE_BUTTON_A;
     if (buttons & (BIT(EGC_GAMEPAD_BUTTON_LEFT_PADDLE1) |
                    BIT(EGC_GAMEPAD_BUTTON_RIGHT_PADDLE1)))

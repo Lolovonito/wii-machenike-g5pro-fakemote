@@ -276,6 +276,7 @@ void fake_wiimote_init_state(fake_wiimote_t *wiimote, input_device_t *input_devi
     wiimote->read_request.size = 0;
     wiimote->reporting_mode = INPUT_REPORT_ID_BTN;
     wiimote->reporting_continuous = false;
+    wiimote->interleave_phase = 0;
 }
 
 void fake_wiimote_handle_hci_cmd_accept_con(fake_wiimote_t *wiimote, u8 role)
@@ -354,15 +355,25 @@ void fake_wiimote_report_input(fake_wiimote_t *wiimote, u16 buttons)
 
 void fake_wiimote_report_accelerometer(fake_wiimote_t *wiimote, u16 acc_x, u16 acc_y, u16 acc_z)
 {
-    wiimote->acc_x = acc_x & 0x3FF;
-    wiimote->acc_y = acc_y & 0x3FF;
-    wiimote->acc_z = acc_z & 0x3FF;
+    u16 x = acc_x & 0x3FF;
+    u16 y = acc_y & 0x3FF;
+    u16 z = acc_z & 0x3FF;
+
+    if (wiimote->acc_x != x || wiimote->acc_y != y || wiimote->acc_z != z) {
+        wiimote->acc_x = x;
+        wiimote->acc_y = y;
+        wiimote->acc_z = z;
+        wiimote->input_dirty = true;
+    }
 }
 
 void fake_wiimote_report_ir_dots(fake_wiimote_t *wiimote,
                                  struct ir_dot_t ir_dots[static IR_MAX_DOTS])
 {
     u8 *ir_data = wiimote->ir_regs.camera_data;
+    u8 old_data[CAMERA_DATA_BYTES];
+
+    memcpy(old_data, ir_data, sizeof(old_data));
 
     switch (wiimote->ir_regs.mode) {
     case IR_MODE_BASIC:
@@ -418,6 +429,11 @@ void fake_wiimote_report_ir_dots(fake_wiimote_t *wiimote,
         memset(ir_data, 0xFF, sizeof(wiimote->ir_regs.camera_data));
         break;
     }
+
+    /* Non-continuous report modes only send data when input_dirty is set;
+     * moving the emulated pointer must wake the report up too. */
+    if (memmismatch(old_data, ir_data, sizeof(old_data)) != sizeof(old_data))
+        wiimote->input_dirty = true;
 }
 
 void fake_wiimote_report_input_ext(fake_wiimote_t *wiimote, u16 buttons, const void *ext_data,
@@ -614,6 +630,29 @@ static inline bool fake_wiimote_process_extension_change(fake_wiimote_t *wiimote
     return true;
 }
 
+static void fake_wiimote_send_interleaved_report(fake_wiimote_t *wiimote, u8 rpt_id)
+{
+    u8 report_data[CONTROLLER_DATA_BYTES] ATTRIBUTE_ALIGN(4);
+    const u8 *ir_data = wiimote->ir_regs.camera_data;
+    u16 buttons = wiimote->buttons;
+
+    if (rpt_id == INPUT_REPORT_ID_INTERLEAVE1) {
+        report_data[2] = (wiimote->acc_x >> 2) & 0xFF;
+        buttons |= ((wiimote->acc_z >> 6) & 3) << 5;
+        buttons |= ((wiimote->acc_z >> 8) & 3) << 13;
+        memcpy(&report_data[3], &ir_data[0], 18);
+    } else {
+        report_data[2] = (wiimote->acc_y >> 2) & 0xFF;
+        buttons |= ((wiimote->acc_z >> 2) & 3) << 5;
+        buttons |= ((wiimote->acc_z >> 4) & 3) << 13;
+        memcpy(&report_data[3], &ir_data[18], 18);
+    }
+
+    memcpy(report_data, &buttons, sizeof(buttons));
+    send_hid_input_report(wiimote->hci_con_handle, wiimote->psm_hid_intr_chn.remote_cid, rpt_id,
+                          report_data, 21);
+}
+
 static void fake_wiimote_send_data_report(fake_wiimote_t *wiimote)
 {
     u8 report_data[CONTROLLER_DATA_BYTES] ATTRIBUTE_ALIGN(4);
@@ -627,6 +666,33 @@ static void fake_wiimote_send_data_report(fake_wiimote_t *wiimote)
     if (wiimote->reporting_mode == INPUT_REPORT_ID_REPORT_DISABLED) {
         /* The wiimote is in this disabled state after an extension change.
            Input reports are not sent, even on button change. */
+        return;
+    }
+
+    /* Interleaved 36-byte IR modes: the Wiimote alternates 0x3e (first 18
+       bytes of IR data) and 0x3f (last 18 bytes). */
+    if (wiimote->reporting_mode == INPUT_REPORT_ID_INTERLEAVE1 ||
+        wiimote->reporting_mode == INPUT_REPORT_ID_INTERLEAVE2) {
+        u8 rpt_id;
+
+        if (!wiimote->reporting_continuous && !wiimote->input_dirty)
+            return;
+
+        rpt_id = wiimote->interleave_phase ? INPUT_REPORT_ID_INTERLEAVE2
+                                           : INPUT_REPORT_ID_INTERLEAVE1;
+        fake_wiimote_send_interleaved_report(wiimote, rpt_id);
+
+        if (wiimote->reporting_continuous) {
+            wiimote->interleave_phase ^= 1;
+            wiimote->input_dirty = false;
+        } else if (wiimote->interleave_phase) {
+            /* 0x3f sent: the pair is complete. */
+            wiimote->interleave_phase = 0;
+            wiimote->input_dirty = false;
+        } else {
+            /* 0x3e sent: send 0x3f on the next tick. */
+            wiimote->interleave_phase = 1;
+        }
         return;
     }
 
@@ -935,6 +1001,7 @@ static void handle_hid_intr_data_output(fake_wiimote_t *wiimote, const u8 *data,
                   mode->continuous, mode->rumble, mode->ack);
         wiimote->reporting_mode = mode->mode;
         wiimote->reporting_continuous = mode->continuous;
+        wiimote->interleave_phase = 0;
         if (mode->ack)
             wiimote_send_ack(wiimote, OUTPUT_REPORT_ID_REPORT_MODE, ERROR_CODE_SUCCESS);
         break;

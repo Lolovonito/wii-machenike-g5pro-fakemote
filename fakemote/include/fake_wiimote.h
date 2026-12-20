@@ -51,6 +51,7 @@ typedef struct fake_wiimote_t {
     /* Reporting mode */
     u8 reporting_mode;
     bool reporting_continuous;
+    u8 interleave_phase;
     /* Status */
     struct {
         u8 leds : 4;

@@ -42,6 +42,8 @@
 #define INPUT_REPORT_ID_BTN_IR_EXP      0x36
 #define INPUT_REPORT_ID_BTN_ACC_IR_EXP  0x37
 #define INPUT_REPORT_ID_EXP21           0x3d
+#define INPUT_REPORT_ID_INTERLEAVE1     0x3e
+#define INPUT_REPORT_ID_INTERLEAVE2     0x3f
 
 /* Host -> Wiimote */
 #define OUTPUT_REPORT_ID_RUMBLE         0x10

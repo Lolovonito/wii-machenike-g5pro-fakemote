@@ -554,7 +554,6 @@ static int patch_conf_bt_dinf(u8 conf_buffer[static CONF_SIZE])
     }
     conf_pads.num_registered = start + count;
 
-    /* Write new paired Wiimote configuration back to the buffer */
     conf_set(conf_buffer, "BT.DINF", &conf_pads, sizeof(conf_pads));
 
     /* Write updated SYSCONF back */
