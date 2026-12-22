@@ -11,15 +11,14 @@
 /* HOME mapeado al botón físico HOME (GUIDE / L3 en Classic). */
 #define FAKEMOTE_MAP_HOME 1
 
-/* Title ID -> required Wiimote extension for games that don't work with the
- * default plain Wiimote. Kirby's Dream Collection needs a sideways Wiimote;
- * Dragon Ball Budokai Tenkaichi 3 needs a Classic Controller.
+/* Title ID -> required Wiimote extension for games that differ from the
+ * default sideways Wiimote (1: LAT). Order of BACK+START cycle:
+ *   1) LAT (sideways Wiimote - default: 2D platformers, Mario Kart, Pocoyo)
+ *   2) WII (upright Wiimote: Wii Party, Wii Sports, Wii Play)
+ *   3) NUN (Wiimote + Nunchuk: Mario Galaxy, Zelda, etc.)
+ *   4) CLS (Classic Controller: WADs, Smash Brawl, Tenkaichi 3, etc.)
  *
- * The title_id stored here uses the low 32 bits of the Wii title ID, which
- * corresponds to the first 4 ASCII characters of the game code (e.g.
- * S72E01 -> 0x53373245). Games not in this table default to WIIMOTE_EXT_NONE
- * (plain Wiimote), the most compatible choice. The user can cycle extensions
- * with BACK+START at any time. */
+ * The title_id uses the low 32 bits of the Wii title ID (first 4 ASCII chars). */
 struct ext_override {
     u64 title_id;
     enum wiimote_ext_e ext;
@@ -27,41 +26,28 @@ struct ext_override {
 };
 
 static const struct ext_override ext_overrides[] = {
-    /* Kirby's Dream Collection / 20th Anniversary: sideways Wiimote only */
-    { 0x0001000053373245ULL, WIIMOTE_EXT_NONE, true },   /* S72E01 USA */
-    { 0x0001000053373250ULL, WIIMOTE_EXT_NONE, true },   /* S72P01 PAL */
-    { 0x000100005337324aULL, WIIMOTE_EXT_NONE, true },   /* S72J01 JPN */
+    /* Wii Party, Wii Sports, Wii Play: upright Wiimote (WII) */
+    { 0x0001000053555045ULL, WIIMOTE_EXT_NONE, false },    /* SUPE01 USA */
+    { 0x0001000053555050ULL, WIIMOTE_EXT_NONE, false },    /* SUPP01 PAL */
+    { 0x0001000052535045ULL, WIIMOTE_EXT_NONE, false },    /* RSPE01 USA */
+    { 0x0001000052535050ULL, WIIMOTE_EXT_NONE, false },    /* RSPP01 PAL */
+    { 0x0001000052484145ULL, WIIMOTE_EXT_NONE, false },    /* RHAE01 USA */
+    { 0x0001000052484150ULL, WIIMOTE_EXT_NONE, false },    /* RHAP01 PAL */
 
-    /* Dragon Ball Z: Budokai Tenkaichi 3: Classic Controller.
- * Game IDs (first 4 ASCII chars): RDSE70 USA, RDSPAF PAL, RDSJAF JPN. */
+    /* Dragon Ball Z: Budokai Tenkaichi 3: Classic Controller (CLS) */
     { 0x0001000052445345ULL, WIIMOTE_EXT_CLASSIC, false }, /* RDSE70 USA */
     { 0x0001000052445350ULL, WIIMOTE_EXT_CLASSIC, false }, /* RDSPAF PAL */
     { 0x000100005244534aULL, WIIMOTE_EXT_CLASSIC, false }, /* RDSJAF JPN */
 
-    /* New Super Mario Bros Wii: plain Wiimote (default) */
-    { 0x00010000534d3245ULL, WIIMOTE_EXT_NONE, false },   /* SM2E01 USA */
-    { 0x00010000534d3250ULL, WIIMOTE_EXT_NONE, false },   /* SM2P01 PAL */
-
-    /* Kirby's Return to Dream Land: plain Wiimote (default) */
-    { 0x00010000534b5245ULL, WIIMOTE_EXT_NONE, false },   /* SKRE01 USA */
-    { 0x00010000534b5250ULL, WIIMOTE_EXT_NONE, false },   /* SKRP01 PAL */
-
-    /* Mario Kart Wii: sideways Wiimote (Wii Wheel grip) */
-    { 0x00010000524d4b45ULL, WIIMOTE_EXT_NONE, true },    /* RMKE01 USA */
-    { 0x00010000524d4b50ULL, WIIMOTE_EXT_NONE, true },    /* RMKP01 PAL */
-    { 0x00010000524d4b4aULL, WIIMOTE_EXT_NONE, true },    /* RMKJ01 JPN */
-    { 0x00010000524d4b57ULL, WIIMOTE_EXT_NONE, true },    /* RMKW01 Wiimmfi/custom */
-    { 0x00010000524d4b43ULL, WIIMOTE_EXT_NONE, true },    /* RMKC01 */
-
-    /* Super Smash Bros Brawl: plain Wiimote (default) */
-    { 0x0001000052534245ULL, WIIMOTE_EXT_NONE, false },   /* RSBE01 USA */
-    { 0x0001000052534250ULL, WIIMOTE_EXT_NONE, false },   /* RSBP01 PAL */
+    /* Super Smash Bros. Brawl: Classic Controller (CLS) */
+    { 0x0001000052534245ULL, WIIMOTE_EXT_CLASSIC, false }, /* RSBE01 USA */
+    { 0x0001000052534250ULL, WIIMOTE_EXT_CLASSIC, false }, /* RSBP01 PAL */
 };
 
 static u64 current_title_id(void);
 
 /* Look up the extension override for the currently running title.
- * Returns WIIMOTE_EXT_NONE and sideways=false if no override exists. */
+ * Defaults to upright Wiimote (WIIMOTE_EXT_NONE, sideways=false). */
 __attribute__((optimize("Os")))
 static void lookup_ext_override(u64 title_id, enum wiimote_ext_e *ext, bool *sideways)
 {
@@ -156,7 +142,6 @@ static struct input_device_t {
     u32 switch_mapping_combo;
     u32 switch_ir_emu_mode_combo;
     u32 recenter_ir_combo;
-    enum bm_ir_emulation_mode_e ir_emu_mode;
     struct bm_ir_emulation_state_t ir_emu_state;
     bool switch_mapping;
     bool switch_ir_emu_mode;
@@ -165,6 +150,7 @@ static struct input_device_t {
     u8 extension;
     u8 ir_emu_mode_idx;
     u32 last_buttons;
+    u32 last_title_low;
 } input_devices[MAX_INPUT_DEVS];
 
 static inline bool has_button(egc_input_device_t *device, egc_gamepad_button_e button)
@@ -195,12 +181,11 @@ void input_device_handle_added(egc_input_device_t *device, void *userdata)
             /* No assigned fake Wiimote yet */
             input_devices[i].assigned_wiimote = NULL;
             input_devices[i].reconnect_delay = 0;
-            /* Start as a plain Wiimote: the most compatible choice. Games that
-             * need a Nunchuk/Classic/sideways layout get it from the title-ID
-             * override table in input_device_assign_wiimote() / resume(). */
+            /* Start in upright Wiimote (WII) as requested. */
             input_devices[i].extension = WIIMOTE_EXT_NONE;
             input_devices[i].sideways = false;
             input_devices[i].last_buttons = 0;
+            input_devices[i].last_title_low = 0;
             /* ir_emu_modes[] index: gyro (Switch Pro), direct (touchpad) or relative (analog stick) */
             if (device->desc->num_gyroscopes > 0)
                 input_devices[i].ir_emu_mode_idx = 3;
@@ -285,8 +270,6 @@ static inline u8 calc_g5_mode(enum wiimote_ext_e ext, bool sideways)
 {
     if (ext == WIIMOTE_EXT_NUNCHUK)
         return 1;
-    if (ext == WIIMOTE_EXT_CLASSIC_WIIU_PRO)
-        return 2;
     if (ext == WIIMOTE_EXT_CLASSIC)
         return 3;
     return sideways ? 4 : 0;
@@ -299,9 +282,11 @@ void input_device_assign_wiimote(input_device_t *input_device, fake_wiimote_t *w
      * controller layout from the first status report. */
     enum wiimote_ext_e ext;
     bool sideways;
-    lookup_ext_override(current_title_id(), &ext, &sideways);
+    u64 tid = current_title_id();
+    lookup_ext_override(tid, &ext, &sideways);
     input_device->extension = ext;
     input_device->sideways = sideways;
+    input_device->last_title_low = (u32)tid;
     input_device->assigned_wiimote = wiimote;
     /* Apply immediately so the game sees the correct controller from the
      * first report, even if init_state already ran. */
@@ -353,9 +338,11 @@ int input_device_resume(input_device_t *input_device)
      * game reads the status, so it accepts the controller. */
     enum wiimote_ext_e ext;
     bool sideways;
-    lookup_ext_override(current_title_id(), &ext, &sideways);
+    u64 tid = current_title_id();
+    lookup_ext_override(tid, &ext, &sideways);
     input_device->extension = ext;
     input_device->sideways = sideways;
+    input_device->last_title_low = (u32)tid;
     if (wiimote) {
         fake_wiimote_set_g5_mode(wiimote, calc_g5_mode(ext, sideways));
         fake_wiimote_set_extension(wiimote, ext);
@@ -446,20 +433,20 @@ bool input_device_report_input(input_device_t *input_device)
 
     if (bm_check_switch_mapping(input->gamepad.buttons, &input_device->switch_mapping,
                                 input_device->switch_mapping_combo)) {
-        if (input_device->extension == WIIMOTE_EXT_NONE && !input_device->sideways) {
-            input_device->extension = WIIMOTE_EXT_NUNCHUK;
-        } else if (input_device->extension == WIIMOTE_EXT_NUNCHUK) {
-            input_device->extension = WIIMOTE_EXT_CLASSIC_WIIU_PRO;
-        } else if (input_device->extension == WIIMOTE_EXT_CLASSIC_WIIU_PRO) {
-            input_device->extension = WIIMOTE_EXT_CLASSIC;
-        } else if (input_device->extension == WIIMOTE_EXT_CLASSIC) {
-            /* Plain Wiimote, held sideways (Kirby's Dream Collection and
-             * other games calibrated for it): same extension, new mapping. */
-            input_device->extension = WIIMOTE_EXT_NONE;
-            input_device->sideways = true;
-        } else {
+        if (input_device->extension == WIIMOTE_EXT_NONE && input_device->sideways) {
+            /* 1: LAT -> 2: WII (upright) */
             input_device->extension = WIIMOTE_EXT_NONE;
             input_device->sideways = false;
+        } else if (input_device->extension == WIIMOTE_EXT_NONE) {
+            /* 2: WII -> 3: NUN */
+            input_device->extension = WIIMOTE_EXT_NUNCHUK;
+        } else if (input_device->extension == WIIMOTE_EXT_NUNCHUK) {
+            /* 3: NUN -> 4: CLS */
+            input_device->extension = WIIMOTE_EXT_CLASSIC;
+        } else {
+            /* 4: CLS -> 1: LAT */
+            input_device->extension = WIIMOTE_EXT_NONE;
+            input_device->sideways = true;
         }
         fake_wiimote_set_g5_mode(wiimote,
                                  calc_g5_mode(input_device->extension, input_device->sideways));
@@ -489,12 +476,9 @@ bool input_device_report_input(input_device_t *input_device)
         bm_ir_emulation_state_reset(&input_device->ir_emu_state);
     }
 
-    /* Identify the running title (ES) and apply the full extension override
-     * so the game accepts the controller. Re-read on a button press and
-     * periodically: the title may not be readable the moment the Wiimote is
-     * assigned or across the loader -> game transition, and some games only
-     * accept the correct extension from their first report. */
-    if (input_device->extension == WIIMOTE_EXT_NONE && !input_device->sideways) {
+    /* Apply per-title override only when the running title changes, so a
+     * manual BACK+START toggle inside a game is never overwritten. */
+    {
         bool due = input->gamepad.buttons &&
                    input->gamepad.buttons != input_device->last_buttons;
         if (++title_retry_counter >= 30) {
@@ -502,14 +486,19 @@ bool input_device_report_input(input_device_t *input_device)
             due = true;
         }
         if (due) {
-            enum wiimote_ext_e ext;
-            bool sideways;
-            lookup_ext_override(current_title_id(), &ext, &sideways);
-            if (ext != WIIMOTE_EXT_NONE || sideways) {
-                input_device->extension = ext;
-                input_device->sideways = sideways;
-                fake_wiimote_set_g5_mode(wiimote, calc_g5_mode(ext, sideways));
-                fake_wiimote_set_extension(wiimote, ext);
+            u64 tid = current_title_id();
+            u32 tid_low = (u32)tid;
+            if (tid_low != input_device->last_title_low) {
+                enum wiimote_ext_e ext;
+                bool sideways;
+                input_device->last_title_low = tid_low;
+                lookup_ext_override(tid, &ext, &sideways);
+                if (ext != input_device->extension || sideways != input_device->sideways) {
+                    input_device->extension = ext;
+                    input_device->sideways = sideways;
+                    fake_wiimote_set_g5_mode(wiimote, calc_g5_mode(ext, sideways));
+                    fake_wiimote_set_extension(wiimote, ext);
+                }
             }
         }
     }
@@ -528,7 +517,9 @@ bool input_device_report_input(input_device_t *input_device)
         u16 ay = input->gamepad.accelerometer[0].y;
         u16 az = input->gamepad.accelerometer[0].z;
         if (input_device->sideways) {
-            fake_wiimote_report_accelerometer(wiimote, az, (u16)(0x3FF - ax), (u16)(0x3FF - ay));
+            /* X=-1g recto en reposo; eje Y invertido (ax) para giro izq/der correcto. */
+            fake_wiimote_report_accelerometer(wiimote, (u16)(0x3FF - az),
+                                              ax, (u16)(0x3FF - ay));
         } else {
             fake_wiimote_report_accelerometer(wiimote, ax, ay, az);
         }
@@ -561,7 +552,7 @@ bool input_device_report_input(input_device_t *input_device)
                        input_mappings.nunchuk_analog_axis_map, &extension_data.nunchuk);
         fake_wiimote_report_input_ext(wiimote, wiimote_buttons, &extension_data,
                                       sizeof(extension_data.nunchuk));
-    } else if (input_device->extension == WIIMOTE_EXT_CLASSIC || input_device->extension == WIIMOTE_EXT_CLASSIC_WIIU_PRO) {
+    } else if (input_device->extension == WIIMOTE_EXT_CLASSIC) {
         bm_map_classic(EGC_GAMEPAD_BUTTON_COUNT, input->gamepad.buttons, EGC_GAMEPAD_AXIS_COUNT,
                        input->gamepad.axes, input_mappings.classic_button_map,
                        input_mappings.classic_analog_axis_map, &extension_data.classic);
