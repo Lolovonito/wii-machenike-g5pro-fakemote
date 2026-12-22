@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<app version="1">
+  <name>G5 Pro Tester</name>
+  <coder>ada</coder>
+  <version>1.0.0</version>
+  <release_date>202612210000</release_date>
+  <short_description>Prueba giroscopio, IMU y botones del Machenike G5 Pro (Switch USB / dongle)</short_description>
+  <long_description>Detecta automaticamente el G5 Pro en Modo Switch (057e:2009) por USB-C y el dongle 2.4G XInput/DInput (2345:e02f / 2345:e02e). Muestra botones, sticks, gatillos, bateria, graficas de giroscopio, acelerometro y cubo 3D. Controles Wiimote: HOME salir, 1 calibrar, 2 reiniciar vista, A reconectar, +/- pagina de diagnostico. Corre bajo IOS 58 (sin FAKEMOTE).</long_description>
+  <ios version="58"/>
+</app>

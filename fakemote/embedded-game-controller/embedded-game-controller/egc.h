@@ -79,6 +79,14 @@ typedef struct {
     s16 z;
 } ATTRIBUTE_PACKED egc_accelerometer_t;
 
+typedef struct {
+    s16 x;
+    s16 y;
+    s16 z;
+    u8 seq;
+    u8 pad;
+} ATTRIBUTE_PACKED egc_gyro_t;
+
 /* Range is 0-32767. A negative x means that there is no touch */
 #define EGC_GAMEPAD_TOUCH_RES 0x7fff
 
@@ -95,6 +103,7 @@ typedef struct egc_input_state_t {
             u32 buttons;
             s16 axes[EGC_GAMEPAD_AXIS_COUNT] ATTRIBUTE_ALIGN(2);
             egc_accelerometer_t accelerometer[EGC_MAX_ACCELEROMETERS];
+            egc_gyro_t gyro;
             egc_point_t touch_points[EGC_MAX_TOUCH_POINTS];
         } ATTRIBUTE_PACKED gamepad;
         /* TODO: add struct for guitar and drums */
@@ -116,6 +125,7 @@ typedef struct egc_device_description_t {
     u8 num_touch_points;
     u8 num_leds;
     u8 num_accelerometers;
+    u8 num_gyroscopes;
     bool has_rumble;
 } ATTRIBUTE_PACKED egc_device_description_t;
 

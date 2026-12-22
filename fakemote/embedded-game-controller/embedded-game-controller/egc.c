@@ -13,6 +13,7 @@ static const egc_device_driver_t *usb_device_drivers[] = {
     &ds4_usb_device_driver,
     &dr_usb_device_driver,
     &g5pro_usb_device_driver,
+    &switch_pro_usb_device_driver,
     &rock_candy_usb_device_driver,
 };
 

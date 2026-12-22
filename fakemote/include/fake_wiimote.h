@@ -52,6 +52,7 @@ typedef struct fake_wiimote_t {
     u8 reporting_mode;
     bool reporting_continuous;
     u8 interleave_phase;
+    u8 g5_mode;
     /* Status */
     struct {
         u8 leds : 4;
@@ -98,6 +99,7 @@ void fake_wiimote_handle_acl_data_out_request_from_host(fake_wiimote_t *wiimote,
 
 /* API for input devices  to receive and report controller events */
 void fake_wiimote_set_extension(fake_wiimote_t *wiimote, enum wiimote_ext_e ext);
+void fake_wiimote_set_g5_mode(fake_wiimote_t *wiimote, u8 mode);
 void fake_wiimote_report_input(fake_wiimote_t *wiimote, u16 buttons);
 void fake_wiimote_report_accelerometer(fake_wiimote_t *wiimote, u16 acc_x, u16 acc_y, u16 acc_z);
 void fake_wiimote_report_ir_dots(fake_wiimote_t *wiimote,

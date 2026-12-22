@@ -8,6 +8,9 @@
 #include "utils.h"
 #include "wiimote.h"
 
+/* HOME mapeado al botón físico HOME (GUIDE / L3 en Classic). */
+#define FAKEMOTE_MAP_HOME 1
+
 /* Title ID -> required Wiimote extension for games that don't work with the
  * default plain Wiimote. Kirby's Dream Collection needs a sideways Wiimote;
  * Dragon Ball Budokai Tenkaichi 3 needs a Classic Controller.
@@ -43,9 +46,12 @@ static const struct ext_override ext_overrides[] = {
     { 0x00010000534b5245ULL, WIIMOTE_EXT_NONE, false },   /* SKRE01 USA */
     { 0x00010000534b5250ULL, WIIMOTE_EXT_NONE, false },   /* SKRP01 PAL */
 
-    /* Mario Kart Wii: plain Wiimote (default) */
-    { 0x00010000524d4b45ULL, WIIMOTE_EXT_NONE, false },   /* RMKE01 USA */
-    { 0x00010000524d4b50ULL, WIIMOTE_EXT_NONE, false },   /* RMKP01 PAL */
+    /* Mario Kart Wii: sideways Wiimote (Wii Wheel grip) */
+    { 0x00010000524d4b45ULL, WIIMOTE_EXT_NONE, true },    /* RMKE01 USA */
+    { 0x00010000524d4b50ULL, WIIMOTE_EXT_NONE, true },    /* RMKP01 PAL */
+    { 0x00010000524d4b4aULL, WIIMOTE_EXT_NONE, true },    /* RMKJ01 JPN */
+    { 0x00010000524d4b57ULL, WIIMOTE_EXT_NONE, true },    /* RMKW01 Wiimmfi/custom */
+    { 0x00010000524d4b43ULL, WIIMOTE_EXT_NONE, true },    /* RMKC01 */
 
     /* Super Smash Bros Brawl: plain Wiimote (default) */
     { 0x0001000052534245ULL, WIIMOTE_EXT_NONE, false },   /* RSBE01 USA */
@@ -56,6 +62,7 @@ static u64 current_title_id(void);
 
 /* Look up the extension override for the currently running title.
  * Returns WIIMOTE_EXT_NONE and sideways=false if no override exists. */
+__attribute__((optimize("Os")))
 static void lookup_ext_override(u64 title_id, enum wiimote_ext_e *ext, bool *sideways)
 {
     *ext = WIIMOTE_EXT_NONE;
@@ -90,7 +97,9 @@ static const struct {
 		[EGC_GAMEPAD_BUTTON_DPAD_RIGHT] = WIIMOTE_BUTTON_RIGHT,
 		[EGC_GAMEPAD_BUTTON_START] = WIIMOTE_BUTTON_PLUS,
 		[EGC_GAMEPAD_BUTTON_BACK] = WIIMOTE_BUTTON_MINUS,
+#if FAKEMOTE_MAP_HOME
 		[EGC_GAMEPAD_BUTTON_GUIDE] = WIIMOTE_BUTTON_HOME,
+#endif
 	},
 	.nunchuk_button_map = {
 		[EGC_GAMEPAD_BUTTON_LEFT_SHOULDER] = NUNCHUK_BUTTON_C,
@@ -115,7 +124,9 @@ static const struct {
 		[EGC_GAMEPAD_BUTTON_LEFT_PADDLE1] = CLASSIC_CTRL_BUTTON_ZL,
 		[EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER] = CLASSIC_CTRL_BUTTON_FULL_R,
 		[EGC_GAMEPAD_BUTTON_LEFT_SHOULDER] = CLASSIC_CTRL_BUTTON_FULL_L,
+#if FAKEMOTE_MAP_HOME
 		[EGC_GAMEPAD_BUTTON_GUIDE] = CLASSIC_CTRL_BUTTON_HOME,
+#endif
 	},
 	.classic_analog_axis_map = {
 		[EGC_GAMEPAD_AXIS_LEFTX] = BM_CLASSIC_ANALOG_AXIS_LEFT_X,
@@ -134,6 +145,7 @@ static const enum bm_ir_emulation_mode_e ir_emu_modes[] = {
     BM_IR_EMULATION_MODE_DIRECT,
     BM_IR_EMULATION_MODE_RELATIVE_ANALOG_AXIS,
     BM_IR_EMULATION_MODE_ABSOLUTE_ANALOG_AXIS,
+    BM_IR_EMULATION_MODE_GYRO,
 };
 
 static struct input_device_t {
@@ -143,10 +155,12 @@ static struct input_device_t {
     u32 reconnect_delay;
     u32 switch_mapping_combo;
     u32 switch_ir_emu_mode_combo;
+    u32 recenter_ir_combo;
     enum bm_ir_emulation_mode_e ir_emu_mode;
     struct bm_ir_emulation_state_t ir_emu_state;
     bool switch_mapping;
     bool switch_ir_emu_mode;
+    bool recenter_ir;
     bool sideways;
     u8 extension;
     u8 ir_emu_mode_idx;
@@ -187,11 +201,19 @@ void input_device_handle_added(egc_input_device_t *device, void *userdata)
             input_devices[i].extension = WIIMOTE_EXT_NONE;
             input_devices[i].sideways = false;
             input_devices[i].last_buttons = 0;
-            /* ir_emu_modes[] index: direct (touchpad) or relative (analog stick) */
-            input_devices[i].ir_emu_mode_idx =
-                (device->desc->num_touch_points > 0) ? 0 : 1;
+            /* ir_emu_modes[] index: gyro (Switch Pro), direct (touchpad) or relative (analog stick) */
+            if (device->desc->num_gyroscopes > 0)
+                input_devices[i].ir_emu_mode_idx = 3;
+            else if (device->desc->num_touch_points > 0)
+                input_devices[i].ir_emu_mode_idx = 0;
+            else
+                input_devices[i].ir_emu_mode_idx = 1;
             /* Start with the pointer centered instead of at the minimum corner */
+            memset(&input_devices[i].ir_emu_state, 0, sizeof(input_devices[i].ir_emu_state));
             bm_ir_emulation_state_reset(&input_devices[i].ir_emu_state);
+            input_devices[i].recenter_ir = false;
+            input_devices[i].recenter_ir_combo =
+                BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK) | BIT(EGC_GAMEPAD_BUTTON_RIGHT_STICK);
 
             if (has_button(device, EGC_GAMEPAD_BUTTON_BACK) &&
                 has_button(device, EGC_GAMEPAD_BUTTON_START)) {
@@ -259,6 +281,17 @@ enum wiimote_ext_e input_device_get_extension(input_device_t *input_device)
     return input_device->extension;
 }
 
+static inline u8 calc_g5_mode(enum wiimote_ext_e ext, bool sideways)
+{
+    if (ext == WIIMOTE_EXT_NUNCHUK)
+        return 1;
+    if (ext == WIIMOTE_EXT_CLASSIC_WIIU_PRO)
+        return 2;
+    if (ext == WIIMOTE_EXT_CLASSIC)
+        return 3;
+    return sideways ? 4 : 0;
+}
+
 void input_device_assign_wiimote(input_device_t *input_device, fake_wiimote_t *wiimote)
 {
     /* Apply the extension override for the currently running title before
@@ -272,6 +305,7 @@ void input_device_assign_wiimote(input_device_t *input_device, fake_wiimote_t *w
     input_device->assigned_wiimote = wiimote;
     /* Apply immediately so the game sees the correct controller from the
      * first report, even if init_state already ran. */
+    wiimote->g5_mode = calc_g5_mode(ext, sideways);
     fake_wiimote_set_extension(wiimote, ext);
 }
 
@@ -322,8 +356,10 @@ int input_device_resume(input_device_t *input_device)
     lookup_ext_override(current_title_id(), &ext, &sideways);
     input_device->extension = ext;
     input_device->sideways = sideways;
-    if (wiimote)
+    if (wiimote) {
+        fake_wiimote_set_g5_mode(wiimote, calc_g5_mode(ext, sideways));
         fake_wiimote_set_extension(wiimote, ext);
+    }
     return egc_input_device_resume(input_device->device);
 }
 
@@ -346,6 +382,7 @@ int input_device_set_rumble(input_device_t *input_device, bool rumble_on)
 /* A Wii Remote held sideways (e.g. Kirby's Dream Collection): the D-pad is
  * turned 90 degrees, and the face buttons under the right thumb are 1/2
  * instead of A/B. L1/L2 still send A/B so menus that ask for them work. */
+__attribute__((optimize("Os")))
 static void map_wiimote_sideways(u32 buttons, const s16 *axes, u16 *out)
 {
     u16 mapped = 0;
@@ -368,8 +405,10 @@ static void map_wiimote_sideways(u32 buttons, const s16 *axes, u16 *out)
         mapped |= WIIMOTE_BUTTON_PLUS;
     if (buttons & BIT(EGC_GAMEPAD_BUTTON_BACK))
         mapped |= WIIMOTE_BUTTON_MINUS;
+#if FAKEMOTE_MAP_HOME
     if (buttons & BIT(EGC_GAMEPAD_BUTTON_GUIDE))
         mapped |= WIIMOTE_BUTTON_HOME;
+#endif
 
     /* Turned D-pad: its up is the Wii Remote's right, and so on. */
     if (buttons & BIT(EGC_GAMEPAD_BUTTON_DPAD_UP))
@@ -394,6 +433,7 @@ static void map_wiimote_sideways(u32 buttons, const s16 *axes, u16 *out)
     *out = mapped;
 }
 
+__attribute__((optimize("Os")))
 bool input_device_report_input(input_device_t *input_device)
 {
     const egc_input_state_t *input = &input_device->device->state;
@@ -421,15 +461,28 @@ bool input_device_report_input(input_device_t *input_device)
             input_device->extension = WIIMOTE_EXT_NONE;
             input_device->sideways = false;
         }
+        fake_wiimote_set_g5_mode(wiimote,
+                                 calc_g5_mode(input_device->extension, input_device->sideways));
         fake_wiimote_set_extension(wiimote, input_device->extension);
         return false;
-    } else if (bm_check_switch_mapping(input->gamepad.buttons, &input_device->switch_ir_emu_mode,
+    } else if (input_device->recenter_ir_combo &&
+               bm_check_switch_mapping(input->gamepad.buttons, &input_device->recenter_ir,
+                                       input_device->recenter_ir_combo)) {
+        bm_ir_emulation_state_reset(&input_device->ir_emu_state);
+        input_device->switch_ir_emu_mode = true;
+    } else if (!(input->gamepad.buttons & BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK)) &&
+               bm_check_switch_mapping(input->gamepad.buttons, &input_device->switch_ir_emu_mode,
                                        input_device->switch_ir_emu_mode_combo)) {
         input_device->ir_emu_mode_idx =
             (input_device->ir_emu_mode_idx + 1) % ARRAY_SIZE(ir_emu_modes);
         /* Direct mode is only supported if we have a touchpad */
         if (ir_emu_modes[input_device->ir_emu_mode_idx] == BM_IR_EMULATION_MODE_DIRECT &&
             input_device->device->desc->num_touch_points == 0) {
+            input_device->ir_emu_mode_idx =
+                (input_device->ir_emu_mode_idx + 1) % ARRAY_SIZE(ir_emu_modes);
+        }
+        if (ir_emu_modes[input_device->ir_emu_mode_idx] == BM_IR_EMULATION_MODE_GYRO &&
+            input_device->device->desc->num_gyroscopes == 0) {
             input_device->ir_emu_mode_idx =
                 (input_device->ir_emu_mode_idx + 1) % ARRAY_SIZE(ir_emu_modes);
         }
@@ -455,6 +508,7 @@ bool input_device_report_input(input_device_t *input_device)
             if (ext != WIIMOTE_EXT_NONE || sideways) {
                 input_device->extension = ext;
                 input_device->sideways = sideways;
+                fake_wiimote_set_g5_mode(wiimote, calc_g5_mode(ext, sideways));
                 fake_wiimote_set_extension(wiimote, ext);
             }
         }
@@ -470,9 +524,14 @@ bool input_device_report_input(input_device_t *input_device)
     }
 
     if (input_device->device->desc->num_accelerometers > 0) {
-        fake_wiimote_report_accelerometer(wiimote, input->gamepad.accelerometer[0].x,
-                                          input->gamepad.accelerometer[0].y,
-                                          input->gamepad.accelerometer[0].z);
+        u16 ax = input->gamepad.accelerometer[0].x;
+        u16 ay = input->gamepad.accelerometer[0].y;
+        u16 az = input->gamepad.accelerometer[0].z;
+        if (input_device->sideways) {
+            fake_wiimote_report_accelerometer(wiimote, az, (u16)(0x3FF - ax), (u16)(0x3FF - ay));
+        } else {
+            fake_wiimote_report_accelerometer(wiimote, ax, ay, az);
+        }
     }
 
     ir_emu_mode = ir_emu_modes[input_device->ir_emu_mode_idx];
@@ -482,6 +541,10 @@ bool input_device_report_input(input_device_t *input_device)
         if (ir_emu_mode == BM_IR_EMULATION_MODE_DIRECT) {
             bm_map_ir_direct(input->gamepad.touch_points[0].x, input->gamepad.touch_points[0].y,
                              ir_dots);
+        } else if (ir_emu_mode == BM_IR_EMULATION_MODE_GYRO) {
+            bm_map_ir_gyro(&input_device->ir_emu_state, input->gamepad.gyro.x,
+                           input->gamepad.gyro.y, input->gamepad.gyro.z, input->gamepad.gyro.seq,
+                           wiimote->rumble_on, ir_dots);
         } else {
             bm_map_ir_analog_axis(ir_emu_mode, &input_device->ir_emu_state, EGC_GAMEPAD_AXIS_COUNT,
                                   input->gamepad.axes, ir_analog_axis_map, ir_dots);
@@ -508,10 +571,10 @@ bool input_device_report_input(input_device_t *input_device)
          * Poblar el núcleo con HOME (Guide y L3). NO añadir cara/d-pad/shoulders
          * al núcleo aquí para no crear entradas fantasma. */
         wiimote_buttons = 0;
+#if FAKEMOTE_MAP_HOME
         if (input->gamepad.buttons & BIT(EGC_GAMEPAD_BUTTON_GUIDE))
             wiimote_buttons |= WIIMOTE_BUTTON_HOME;
-        if (input->gamepad.buttons & BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK))
-            wiimote_buttons |= WIIMOTE_BUTTON_HOME;
+#endif
         fake_wiimote_report_input_ext(wiimote, wiimote_buttons, &extension_data.classic,
                                       sizeof(extension_data.classic));
     }

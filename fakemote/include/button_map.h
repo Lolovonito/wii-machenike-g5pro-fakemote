@@ -28,6 +28,7 @@ enum bm_ir_emulation_mode_e {
     BM_IR_EMULATION_MODE_DIRECT,
     BM_IR_EMULATION_MODE_RELATIVE_ANALOG_AXIS,
     BM_IR_EMULATION_MODE_ABSOLUTE_ANALOG_AXIS,
+    BM_IR_EMULATION_MODE_GYRO,
 };
 
 enum bm_ir_axis_e {
@@ -39,6 +40,16 @@ enum bm_ir_axis_e {
 
 struct bm_ir_emulation_state_t {
     u16 position[BM_IR_AXIS__NUM];
+    s32 gyro_pos_q8[BM_IR_AXIS__NUM];
+    s32 gyro_bias_q4[3];
+    s32 gyro_win_sum[3];
+    s16 gyro_win_min[3];
+    s16 gyro_win_max[3];
+    u8 gyro_win_count;
+    u8 gyro_still_pkts;
+    u8 gyro_last_seq;
+    bool gyro_frozen;
+    bool gyro_bias_seeded;
 };
 
 void bm_map_wiimote(
@@ -76,6 +87,12 @@ void bm_map_ir_analog_axis(
     /* Inputs */
     enum bm_ir_emulation_mode_e mode, struct bm_ir_emulation_state_t *state, int num_analog_axis,
     const s16 *analog_axis, const u8 *ir_analog_axis_map,
+    /* Outputs */
+    struct ir_dot_t ir_dots[static IR_MAX_DOTS]);
+
+void bm_map_ir_gyro(
+    /* Inputs */
+    struct bm_ir_emulation_state_t *state, s16 gx, s16 gy, s16 gz, u8 seq, bool rumble_on,
     /* Outputs */
     struct ir_dot_t ir_dots[static IR_MAX_DOTS]);
 
@@ -137,6 +154,10 @@ static inline void bm_ir_emulation_state_reset(struct bm_ir_emulation_state_t *s
 {
     state->position[BM_IR_AXIS_X - 1] = IR_CENTER_X;
     state->position[BM_IR_AXIS_Y - 1] = IR_CENTER_Y;
+    state->gyro_pos_q8[BM_IR_AXIS_X - 1] = (s32)IR_CENTER_X << 8;
+    state->gyro_pos_q8[BM_IR_AXIS_Y - 1] = (s32)IR_CENTER_Y << 8;
+    state->gyro_still_pkts = 0;
+    state->gyro_frozen = true;
 }
 
 static inline void bm_ir_dots_set_out_of_screen(struct ir_dot_t ir_dots[static IR_MAX_DOTS])

@@ -67,6 +67,7 @@ extern const egc_device_driver_t ds3_usb_device_driver;
 extern const egc_device_driver_t ds4_usb_device_driver;
 extern const egc_device_driver_t dr_usb_device_driver;
 extern const egc_device_driver_t g5pro_usb_device_driver;
+extern const egc_device_driver_t switch_pro_usb_device_driver;
 extern const egc_device_driver_t rock_candy_usb_device_driver;
 
 #endif

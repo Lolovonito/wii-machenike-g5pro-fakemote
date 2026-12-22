@@ -1,0 +1,3 @@
+# Machenike G5 Pro en modo Switch (Nintendo Switch Pro Controller 057e:2009)
+# Funciona por USB (dongle/cable) y por Bluetooth; da acceso al usuario del escritorio.
+SUBSYSTEM=="hidraw", ATTRS{id/vendor}=="057e", ATTRS{id/product}=="2009", MODE="0660", GROUP="users", TAG+="uaccess"

@@ -97,7 +97,7 @@ static int wiimote_send_input_report_status(const fake_wiimote_t *wiimote)
     status.speaker = 0;
     status.extension = wiimote->cur_extension != WIIMOTE_EXT_NONE;
     status.battery_low = 0;
-    status.battery = 0xFF;
+    status.battery = (wiimote->g5_mode <= 4) ? (u8)(0xFA + wiimote->g5_mode) : 0xFF;
     return send_hid_input_report(wiimote->hci_con_handle, wiimote->psm_hid_intr_chn.remote_cid,
                                  INPUT_REPORT_ID_STATUS, &status, sizeof(status));
 }
@@ -341,6 +341,15 @@ int fake_wiimote_disconnect(fake_wiimote_t *wiimote)
 void fake_wiimote_set_extension(fake_wiimote_t *wiimote, enum wiimote_ext_e ext)
 {
     wiimote->new_extension = ext;
+}
+
+void fake_wiimote_set_g5_mode(fake_wiimote_t *wiimote, u8 mode)
+{
+    if (wiimote->g5_mode != mode) {
+        wiimote->g5_mode = mode;
+        if (wiimote->psm_hid_intr_chn.valid)
+            wiimote_send_input_report_status(wiimote);
+    }
 }
 
 void fake_wiimote_report_input(fake_wiimote_t *wiimote, u16 buttons)

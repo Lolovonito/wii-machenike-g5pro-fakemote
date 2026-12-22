@@ -16,7 +16,10 @@ Proyecto para usar el control **Machenike G5 Pro** (dongle 2.4G USB, `VID:PID 23
 | Artefacto | SHA-256 | Tamaño | Notas |
 |---|---|---|---|
 | `FAKEMOTE.app` (base, probado) | `eb78023d8528d5bcc22c7ef5a7750fa6ac1c3cfa1e9cb5d3e7c1fb1c2aaa35f2` | 34,308 B, 5 PHDR | Filtro `if#2`, mapeo XInput real, overrides Kirby/Tenkaichi 3, HOME en Classic. |
-| `FAKEMOTE.app` (actual, 83c3b99) | `26ce87b4581c070645c6ffbaa4ca3ed24ae2c88084df2c8370f8f4ccac71a53a` | 34,628 B, 5 PHDR | Igual que el base + **arranque seguro**: elimina sondeo SI y escritura forzada de SYSCONF en `main()` para que USB Loader GX no se cuelgue en "Loading config files" tras reinstalar cIOS 252. |
+| `FAKEMOTE.app` (`83c3b99`, `d2x-g5pro/` y `sd-ready/`) | `26ce87b4581c070645c6ffbaa4ca3ed24ae2c88084df2c8370f8f4ccac71a53a` | 34,628 B, 5 PHDR | **Solo XInput (`2345:E02F`)**. Arranque seguro sin cuelgue de USB Loader GX. No incluye `switch_pro.c`. Respaldo: `backups/FAKEMOTE_2026-12-20_83c3b99_xinput_only_26ce87b4.app`. |
+| `FAKEMOTE.app` (`fakemote/build/`, 21 dic 00:55 Linux) | `b97219eb38d3cf4a5a4aa70eaab143742f297ff791b0b88918a91bb1f7e2c8b6` | 36,048 B, 5 PHDR | **Incluye `switch_pro.c` (`057E:2009`)**: botones, sticks y acelerómetro (sin giro-IR; HOME deshabilitado temporalmente). Respaldo: `backups/FAKEMOTE_2026-12-21_linux_switch_no_gyro_b97219eb.app`. |
+| `FAKEMOTE.app` (`fakemote/build-win/`, 21 dic 17:30 Win) | `48171ff7e0b0eff9ac5c7e6404f133572d16426891d07c33c675e45759e43db4` | 36,048 B, 5 PHDR | **Incluye `switch_pro.c` (`057E:2009`)**, compilado con devkitARM Windows (mismo código sin giro-IR). Respaldo: `backups/FAKEMOTE_2026-12-21_win_switch_no_gyro_48171ff7.app`. |
+| `wii-g5pro-tester.dol` (actual, 21 dic 19:03) | `5db46070c6dedd70a4d9ace57880148c8f8dce902354c5960d516bb28bad152f` | 389,312 B | Tester nativo Wii con handshake Switch Pro `057E:2009` (`wii-g5pro-tester/wii-g5pro-tester.dol`). Nota: `wii-g5pro-tester/sd-ready/` aún tiene una copia vieja (`41cab608…`). |
 | `wii-debug-server` 0.10.3 | `2701cb76084f5929dc19995d96a89b56876c34e9d01de9f4704ebc8c794fa76c` | 540,448 B | DOL en `wii-debug-server/` y `sd-ready/apps/wii-debug-server/boot.dol`. |
 | Original en `~/Descargas/FAKEMOTE.app` | `aacbcf401d47332cf8d423aa14356967643f6f0f1a12124c2c4a27107c7244c2` | 31,440 B | Intacto; no modificar. |
 

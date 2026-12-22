@@ -229,7 +229,8 @@ static void parse_hid_report(egc_input_device_t *device, const u8 *data, u16 len
     if (r->report_id != 0x07)
         return;
 
-    u32 buttons = r->buttons_lo | ((u32)r->buttons_hi << 8) | hat_to_bits(r->hat);
+    u32 buttons = (r->buttons_lo | ((u32)r->buttons_hi << 8));
+    buttons |= hat_to_bits(r->hat);
     if (r->l2_analog > 64) buttons |= BIT(G5_BTN_L2);
     if (r->r2_analog > 64) buttons |= BIT(G5_BTN_R2);
 
