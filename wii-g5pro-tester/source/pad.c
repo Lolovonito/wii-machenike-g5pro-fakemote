@@ -880,10 +880,8 @@ static int open_switch(s32 fd, const usb_devdesc *udd, int have_desc, double now
     /* Endpoints conocidos del Switch Pro (0x82 IN / 0x02 OUT).
      * Si no se pudo leer el descriptor, se usan estos valores por defecto
      * porque 0x81/0x01 no son correctos para este dispositivo. */
-    if (have_desc) {
+    if (have_desc)
         find_switch_eps(udd, have_desc, &ep_in, &ep_out);
-        USB_FreeDescriptors((usb_devdesc *)udd);
-    }
 
     clear_pad_state();
     st->kind = PAD_KIND_SWITCH;

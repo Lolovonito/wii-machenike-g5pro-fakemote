@@ -286,7 +286,7 @@ void input_device_assign_wiimote(input_device_t *input_device, fake_wiimote_t *w
     lookup_ext_override(tid, &ext, &sideways);
     input_device->extension = ext;
     input_device->sideways = sideways;
-    input_device->last_title_low = (u32)tid;
+    input_device->last_title_low = ((u32)(tid >> 32) == 0x00010000U) ? (u32)tid : 0;
     input_device->assigned_wiimote = wiimote;
     /* Apply immediately so the game sees the correct controller from the
      * first report, even if init_state already ran. */
@@ -342,7 +342,7 @@ int input_device_resume(input_device_t *input_device)
     lookup_ext_override(tid, &ext, &sideways);
     input_device->extension = ext;
     input_device->sideways = sideways;
-    input_device->last_title_low = (u32)tid;
+    input_device->last_title_low = ((u32)(tid >> 32) == 0x00010000U) ? (u32)tid : 0;
     if (wiimote) {
         fake_wiimote_set_g5_mode(wiimote, calc_g5_mode(ext, sideways));
         fake_wiimote_set_extension(wiimote, ext);
@@ -476,19 +476,16 @@ bool input_device_report_input(input_device_t *input_device)
         bm_ir_emulation_state_reset(&input_device->ir_emu_state);
     }
 
-    /* Apply per-title override only when the running title changes, so a
-     * manual BACK+START toggle inside a game is never overwritten. */
-    {
-        bool due = input->gamepad.buttons &&
-                   input->gamepad.buttons != input_device->last_buttons;
-        if (++title_retry_counter >= 30) {
+    /* Apply per-title override when the title changes. Stop hammering /dev/es
+     * once a Wii disc title (0x00010000xxxxxxxx) is locked in, and never poll
+     * on every button press (opening /dev/es constantly can break disc I/O in
+     * games like Super Smash Bros. Brawl). */
+    if (!input_device->last_title_low) {
+        if (++title_retry_counter >= 200) {
             title_retry_counter = 0;
-            due = true;
-        }
-        if (due) {
             u64 tid = current_title_id();
             u32 tid_low = (u32)tid;
-            if (tid_low != input_device->last_title_low) {
+            if ((u32)(tid >> 32) == 0x00010000U && tid_low != 0) {
                 enum wiimote_ext_e ext;
                 bool sideways;
                 input_device->last_title_low = tid_low;

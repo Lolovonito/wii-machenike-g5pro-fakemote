@@ -482,7 +482,12 @@ static s32 Patch_OH1UsbModule(void)
     return 0;
 }
 
-static int read_conf(u8 conf_buffer[static 0x4000])
+static struct {
+    u8 buffer[CONF_SIZE];
+    struct conf_pads_setting pads;
+} conf_init ATTRIBUTE_ALIGN(32);
+
+static int read_conf(u8 conf_buf[static 0x4000])
 {
     int fd, ret;
 
@@ -490,14 +495,16 @@ static int read_conf(u8 conf_buffer[static 0x4000])
     if (fd < 0)
         return fd;
 
-    ret = os_read(fd, conf_buffer, 0x4000);
+    os_sync_before_read(conf_buf, 0x4000);
+    ret = os_read(fd, conf_buf, 0x4000);
+    os_sync_before_read(conf_buf, 0x4000);
 
     os_close(fd);
 
     return ret;
 }
 
-static int write_conf(u8 conf_buffer[static 0x4000])
+static int write_conf(u8 conf_buf[static 0x4000])
 {
     int fd, ret;
 
@@ -505,34 +512,35 @@ static int write_conf(u8 conf_buffer[static 0x4000])
     if (fd < 0)
         return fd;
 
-    ret = os_write(fd, conf_buffer, 0x4000);
+    os_sync_after_write(conf_buf, 0x4000);
+    ret = os_write(fd, conf_buf, 0x4000);
 
     os_close(fd);
 
     return ret;
 }
 
-static int patch_conf_bt_dinf(u8 conf_buffer[static CONF_SIZE])
+static int patch_conf_bt_dinf(u8 conf_buf[static CONF_SIZE])
 {
-    static struct conf_pads_setting conf_pads;
+    struct conf_pads_setting *conf_pads = &conf_init.pads;
     bdaddr_t bdaddr;
     int ret;
     int paired_count;
     int start, count;
 
     /* Get paired Wiimote configuration */
-    ret = conf_get(conf_buffer, "BT.DINF", &conf_pads, sizeof(conf_pads));
+    ret = conf_get(conf_buf, "BT.DINF", conf_pads, sizeof(*conf_pads));
     LOG_DEBUG("conf_get(): %d\n", ret);
-    if (ret != sizeof(conf_pads))
+    if (ret != sizeof(*conf_pads))
         return IOS_EINVAL;
-    LOG_DEBUG("  num_registered: %d\n", conf_pads.num_registered);
+    LOG_DEBUG("  num_registered: %d\n", conf_pads->num_registered);
 
     /* Check how many "Fake Wiimotes" are paired */
     paired_count = 0;
-    for (int i = 0; i < conf_pads.num_registered; i++) {
-        LOG_DEBUG("  registered[%d]: \"%s\"\n", i, conf_pads.registered[i].name);
+    for (int i = 0; i < conf_pads->num_registered; i++) {
+        LOG_DEBUG("  registered[%d]: \"%s\"\n", i, conf_pads->registered[i].name);
         /* Check if the bdaddr matches */
-        baswap(&bdaddr, &conf_pads.registered[i].bdaddr);
+        baswap(&bdaddr, &conf_pads->registered[i].bdaddr);
         if (bacmp(&bdaddr, &FAKE_WIIMOTE_BDADDR(paired_count)) == 0)
             paired_count++;
     }
@@ -542,22 +550,23 @@ static int patch_conf_bt_dinf(u8 conf_buffer[static CONF_SIZE])
     if (paired_count >= 2)
         return 0;
     count = 2 - paired_count;
-    start = MIN2(conf_pads.num_registered, CONF_PAD_MAX_REGISTERED - 2);
+    start = MIN2(conf_pads->num_registered, CONF_PAD_MAX_REGISTERED - 2);
 
     for (int i = 0; i < count; i++) {
         /* Copy MAC address */
-        baswap(&conf_pads.registered[start + i].bdaddr, &FAKE_WIIMOTE_BDADDR(i));
+        baswap(&conf_pads->registered[start + i].bdaddr, &FAKE_WIIMOTE_BDADDR(i));
         /* Generate and copy the name:
          *   Wii memcmps the name with "Nintendo RVL-CNT-01" and size 19 */
-        snprintf(conf_pads.registered[start + i].name, sizeof(conf_pads.registered[start + i].name),
+        snprintf(conf_pads->registered[start + i].name,
+                 sizeof(conf_pads->registered[start + i].name),
                  "Nintendo RVL-CNT-01 (Fake Wiimote %d)", i);
     }
-    conf_pads.num_registered = start + count;
+    conf_pads->num_registered = start + count;
 
-    conf_set(conf_buffer, "BT.DINF", &conf_pads, sizeof(conf_pads));
+    conf_set(conf_buf, "BT.DINF", conf_pads, sizeof(*conf_pads));
 
     /* Write updated SYSCONF back */
-    ret = write_conf(conf_buffer);
+    ret = write_conf(conf_buf);
     if (ret != CONF_SIZE)
         return IOS_EINVAL;
 
@@ -566,7 +575,7 @@ static int patch_conf_bt_dinf(u8 conf_buffer[static CONF_SIZE])
 
 int main(void)
 {
-    static u8 conf_buffer[CONF_SIZE];
+    u8 *conf_buffer = conf_init.buffer;
     int ret;
 
     /* Print info */
