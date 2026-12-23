@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stddef.h>
 #include <stdio.h>
 
 #include "ipc.h"
@@ -56,29 +57,6 @@ struct usb_hid_v5_transfer {
 } ATTRIBUTE_PACKED;
 static_assert(sizeof(struct usb_hid_v5_transfer) == 64);
 
-/* USBv5 VEN message structure (layout esperado por IOS) */
-typedef struct {
-    s32 dev_id;                 // 0x00
-    u32 pad0;                   // 0x04 (siempre 0)
-    union {
-        struct {
-            u8  bmRequestType;  // 0x08
-            u8  bRequest;       // 0x09
-            u16 wValue;         // 0x0A
-            u16 wIndex;         // 0x0C
-            u16 wLength;        // 0x0E
-            u32 rpData;         // 0x10
-        } __attribute__((packed)) ctrl;
-        struct {
-            u32 rpData;         // 0x08
-            u16 wLength;        // 0x0C
-            u8  bEndpoint;      // 0x0E (SIN pad[4] previo)
-        } __attribute__((packed)) intr;
-        u8 raw[24];             // 0x08..0x1F
-    };
-} __attribute__((packed, aligned(32))) usb_ven_v5_transfer;
-static_assert(sizeof(usb_ven_v5_transfer) == 32);
-
 typedef struct {
     void *priv;
     /* VID and PID */
@@ -114,13 +92,13 @@ typedef struct {
     u8 buffer[128] ATTRIBUTE_ALIGN(32);
     areply reply;
     ioctlv vectors[2];
-    union {
-        struct usb_hid_v5_transfer hid;
-        usb_ven_v5_transfer ven;
-    } cmd;
+    struct usb_hid_v5_transfer cmd ATTRIBUTE_ALIGN(32);
     struct egc_usb_transfer_t t;
     egc_transfer_cb callback;
 } ogc_transfer_t;
+static_assert(offsetof(ogc_transfer_t, buffer) % 32 == 0);
+static_assert(offsetof(ogc_transfer_t, cmd) % 32 == 0);
+static_assert(sizeof(ogc_transfer_t) % 32 == 0);
 
 static egc_device_description_t s_device_descriptions[MAX_ACTIVE_DEVICES];
 
@@ -139,25 +117,17 @@ static ogc_event_queue_t s_ogc_event_queue;
 
 static ogc_device_t s_devices[MAX_ACTIVE_DEVICES] ATTRIBUTE_ALIGN(32);
 static egc_usb_device_entry_t device_change_devices[USB_MAX_DEVICES] ATTRIBUTE_ALIGN(32);
-static egc_usb_device_entry_t ven_device_change_devices[16] ATTRIBUTE_ALIGN(32);
 static ogc_transfer_t s_transfers[MAX_ACTIVE_TRANSFERS] ATTRIBUTE_ALIGN(32);
 static int host_fd = -1;
-static int ven_host_fd = -1;
 static u8 worker_thread_stack[1024] ATTRIBUTE_ALIGN(32);
-static u8 ven_worker_thread_stack[1024] ATTRIBUTE_ALIGN(32);
 static u32 queue_data[32] ATTRIBUTE_ALIGN(32);
-static u32 ven_queue_data[16] ATTRIBUTE_ALIGN(32);
 static int queue_id = -1;
-static int ven_queue_id = -1;
 static egc_event_cb s_event_handler;
 
 /* Async notification messages */
 static areply notification_messages[2] = { 0 };
-static areply ven_notification_messages[2] = { 0 };
 #define MESSAGE_DEVCHANGE    &notification_messages[0]
 #define MESSAGE_ATTACHFINISH &notification_messages[1]
-#define MESSAGE_VEN_DEVCHANGE    &ven_notification_messages[0]
-#define MESSAGE_VEN_ATTACHFINISH &ven_notification_messages[1]
 
 #ifdef __arm__
 static u32 saved_cprs;
@@ -268,139 +238,48 @@ static inline void build_ctrl_transfer(struct usb_hid_v5_transfer *transfer, ogc
     transfer->ctrl.wIndex = wIndex;
 }
 
-static inline int device_queue_id(const ogc_device_t *device)
-{
-    return (device->usb.host_fd == ven_host_fd) ? ven_queue_id : queue_id;
-}
-
 static inline int usb_hid_v5_ctrl_transfer_async(ogc_transfer_t *t, u8 bmRequest, u16 wValue,
                                                  u16 wIndex, int qid)
 {
     ogc_device_t *device = ogc_device_from_input_device(t->t.device);
     int out = !(t->t.endpoint & EGC_USB_ENDPOINT_IN);
+    struct usb_hid_v5_transfer *transfer = &t->cmd;
 
-    if (device->usb.host_fd == ven_host_fd) {
-        usb_ven_v5_transfer *transfer = &t->cmd.ven;
-        memset(transfer, 0, sizeof(*transfer));
-        transfer->dev_id = device->usb.dev_id;
-        transfer->ctrl.bmRequestType = t->t.endpoint;
-        transfer->ctrl.bRequest = bmRequest;
-        transfer->ctrl.wValue = wValue;
-        transfer->ctrl.wIndex = wIndex;
-        transfer->ctrl.wLength = t->t.length;
-        transfer->ctrl.rpData = (u32)t->t.data;
+    memset(transfer, 0, sizeof(*transfer));
+    transfer->dev_id = device->usb.dev_id;
+    transfer->ctrl.bmRequestType = t->t.endpoint;
+    transfer->ctrl.bmRequest = bmRequest;
+    transfer->ctrl.wValue = wValue;
+    transfer->ctrl.wIndex = wIndex;
+    transfer->ctrl.wLength = t->t.length;
+    transfer->ctrl.rpData = t->t.data;
 
-        t->vectors[0].data = transfer;
-        t->vectors[0].len = sizeof(*transfer);
-        t->vectors[1].data = t->t.data;
-        t->vectors[1].len = t->t.length;
+    t->vectors[0].data = transfer;
+    t->vectors[0].len = sizeof(*transfer);
+    t->vectors[1].data = t->t.data;
+    t->vectors[1].len = t->t.length;
 
-        if (out) {
-            os_sync_after_write(transfer, sizeof(*transfer));
-            if (t->t.length > 0) os_sync_after_write(t->t.data, t->t.length);
-        } else {
-            os_sync_after_write(transfer, sizeof(*transfer));
-            if (t->t.length > 0) os_sync_before_read(t->t.data, t->t.length);
-        }
-        return os_ioctlv_async(device->usb.host_fd, USBV5_IOCTL_CTRLMSG, 1 + out, 1 - out, t->vectors,
-                               qid, &t->reply);
-    }
-
-    {
-        struct usb_hid_v5_transfer *transfer = &t->cmd.hid;
-        memset(transfer, 0, sizeof(*transfer));
-        transfer->dev_id = device->usb.dev_id;
-        transfer->ctrl.bmRequestType = t->t.endpoint;
-        transfer->ctrl.bmRequest = bmRequest;
-        transfer->ctrl.wValue = wValue;
-        transfer->ctrl.wIndex = wIndex;
-        transfer->ctrl.wLength = t->t.length;
-        transfer->ctrl.rpData = t->t.data;
-
-        t->vectors[0].data = transfer;
-        t->vectors[0].len = sizeof(*transfer);
-        t->vectors[1].data = t->t.data;
-        t->vectors[1].len = t->t.length;
-
-        return os_ioctlv_async(device->usb.host_fd, USBV5_IOCTL_CTRLMSG, 1 + out, 1 - out, t->vectors,
-                               qid, &t->reply);
-    }
+    return os_ioctlv_async(device->usb.host_fd, USBV5_IOCTL_CTRLMSG, 1 + out, 1 - out, t->vectors,
+                           qid, &t->reply);
 }
 
 static inline int usb_hid_v5_intr_transfer_async(ogc_transfer_t *t, int qid)
 {
     ogc_device_t *device = ogc_device_from_input_device(t->t.device);
     int out = !(t->t.endpoint & EGC_USB_ENDPOINT_IN);
+    struct usb_hid_v5_transfer *transfer = &t->cmd;
 
-    if (device->usb.host_fd == ven_host_fd) {
-        usb_ven_v5_transfer *transfer = &t->cmd.ven;
-        memset(transfer, 0, sizeof(*transfer));
-        transfer->dev_id = device->usb.dev_id;
-        transfer->intr.rpData = (u32)t->t.data;
-        transfer->intr.wLength = t->t.length;
-        transfer->intr.bEndpoint = t->t.endpoint;
+    memset(transfer, 0, sizeof(*transfer));
+    transfer->dev_id = device->usb.dev_id;
+    transfer->intr.out = out;
 
-        t->vectors[0].data = transfer;
-        t->vectors[0].len = sizeof(*transfer);
-        t->vectors[1].data = t->t.data;
-        t->vectors[1].len = t->t.length;
+    t->vectors[0].data = transfer;
+    t->vectors[0].len = sizeof(*transfer);
+    t->vectors[1].data = t->t.data;
+    t->vectors[1].len = t->t.length;
 
-        if (out) {
-            os_sync_after_write(transfer, sizeof(*transfer));
-            if (t->t.length > 0) os_sync_after_write(t->t.data, t->t.length);
-        } else {
-            os_sync_after_write(transfer, sizeof(*transfer));
-            if (t->t.length > 0) os_sync_before_read(t->t.data, t->t.length);
-        }
-        /* VEN: ioctl 19 para IN y OUT */
-        return os_ioctlv_async(device->usb.host_fd, USBV5_IOCTL_INTRMSG, 1 + out, 1 - out, t->vectors,
-                               qid, &t->reply);
-    }
-
-    {
-        struct usb_hid_v5_transfer *transfer = &t->cmd.hid;
-        memset(transfer, 0, sizeof(*transfer));
-        transfer->dev_id = device->usb.dev_id;
-        transfer->intr.out = out;
-
-        t->vectors[0].data = transfer;
-        t->vectors[0].len = sizeof(*transfer);
-        t->vectors[1].data = t->t.data;
-        t->vectors[1].len = t->t.length;
-
-        return os_ioctlv_async(device->usb.host_fd, USBV5_IOCTL_INTRMSG, 1 + out, 1 - out, t->vectors,
-                               qid, &t->reply);
-    }
-}
-
-
-static bool usb_v5_is_x360_interface(int fd, u32 dev_id)
-{
-    u32 inbuf[8] ATTRIBUTE_ALIGN(32);
-    u8 outbuf[96] ATTRIBUTE_ALIGN(32);
-
-    memset(inbuf, 0, sizeof(inbuf));
-    inbuf[0] = dev_id;
-    if (os_ioctl(fd, USBV5_IOCTL_GETDEVPARAMS, inbuf, sizeof(inbuf), outbuf, sizeof(outbuf)) != 0) {
-        LOG_DEBUG("GETDEVPARAMS failed for dev_id: 0x%" PRIx32 "\n", dev_id);
-        return false;
-    }
-    
-    /* Log descriptor for debugging */
-    LOG_DEBUG("Descriptor for dev_id 0x%" PRIx32 ": %02x %02x %02x %02x %02x %02x %02x %02x ...\n",
-              dev_id, outbuf[32], outbuf[33], outbuf[34], outbuf[57], outbuf[58], outbuf[59], outbuf[0], outbuf[1]);
-
-    /* Accept if any interface descriptor shows XInput class ff/5d/01. */
-    for (int i = 0; i <= (int)sizeof(outbuf) - 9; i++) {
-        if (outbuf[i] == 0x09 && outbuf[i + 1] == 0x04 &&
-            outbuf[i + 5] == 0xFF && outbuf[i + 6] == 0x5D && outbuf[i + 7] == 0x01) {
-            LOG_DEBUG("XInput interface found at offset %d\n", i);
-            return true;
-        }
-    }
-    
-    LOG_DEBUG("XInput interface NOT found for dev_id 0x%" PRIx32 "\n", dev_id);
-    return false;
+    return os_ioctlv_async(device->usb.host_fd, USBV5_IOCTL_INTRMSG, 1 + out, 1 - out, t->vectors,
+                           qid, &t->reply);
 }
 
 static int usb_hid_v5_attach(int host_fd, u32 dev_id)
@@ -440,7 +319,6 @@ static const egc_usb_transfer_t *ogc_ctrl_transfer_async(egc_input_device_t *dev
                                                          egc_transfer_cb callback)
 {
     ogc_transfer_t *t = get_free_transfer();
-    ogc_device_t *dev = (ogc_device_t *)device;
     if (!t)
         return NULL;
 
@@ -456,7 +334,7 @@ static const egc_usb_transfer_t *ogc_ctrl_transfer_async(egc_input_device_t *dev
     t->t.length = length;
     t->t.data = t->buffer;
     t->callback = callback;
-    int rc = usb_hid_v5_ctrl_transfer_async(t, request, value, index, device_queue_id(dev));
+    int rc = usb_hid_v5_ctrl_transfer_async(t, request, value, index, queue_id);
     if (rc < 0) {
         t->t.device = NULL; /* Mark as unused */
         t = NULL;
@@ -469,7 +347,6 @@ static const egc_usb_transfer_t *ogc_intr_transfer_async(egc_input_device_t *dev
                                                          egc_transfer_cb callback)
 {
     ogc_transfer_t *t = get_free_transfer();
-    ogc_device_t *dev = (ogc_device_t *)device;
     if (!t)
         return NULL;
 
@@ -485,7 +362,7 @@ static const egc_usb_transfer_t *ogc_intr_transfer_async(egc_input_device_t *dev
     t->t.length = length;
     t->t.data = t->buffer;
     t->callback = callback;
-    int rc = usb_hid_v5_intr_transfer_async(t, device_queue_id(dev));
+    int rc = usb_hid_v5_intr_transfer_async(t, queue_id);
     if (rc < 0) {
         t->t.device = NULL; /* Mark as unused */
         return NULL;
@@ -498,14 +375,13 @@ static int ogc_set_timer(egc_input_device_t *input_device, int time_us, int repe
 {
     ogc_device_t *device = (ogc_device_t *)input_device;
     int rc;
-    int qid = device_queue_id(device);
 
     if (device->timer_id > 0) {
         os_stop_timer(device->timer_id);
         rc = os_restart_timer(device->timer_id, time_us, repeat_time_us);
     } else {
         device->timer_id =
-            os_create_timer(time_us, repeat_time_us, qid, (s32)&device->timer_id);
+            os_create_timer(time_us, repeat_time_us, queue_id, (s32)&device->timer_id);
         rc = device->timer_id;
     }
     device->timer_callback = callback;
@@ -549,7 +425,7 @@ static void ogc_device_free(ogc_device_t *device)
     }
 }
 
-static void handle_device_change_reply(int fd, areply *reply, u16 only_vid, u16 only_pid,
+static void handle_device_change_reply(int fd, areply *reply,
                                        egc_usb_device_entry_t *device_list)
 {
     ogc_device_t *device;
@@ -602,9 +478,6 @@ static void handle_device_change_reply(int fd, areply *reply, u16 only_vid, u16 
         LOG_DEBUG("[%d] VID: 0x%04" PRIx16 ", PID: 0x%04" PRIx16 ", dev_id: 0x%" PRIx32 "\n", i,
                   vid, pid, dev_id);
 
-        if (only_vid && (vid != only_vid || pid != only_pid))
-            continue;
-
         /* Check if we already have that device (same dev_id) connected */
         if (is_usb_device_connected(dev_id))
             continue;
@@ -619,14 +492,9 @@ static void handle_device_change_reply(int fd, areply *reply, u16 only_vid, u16 
         if (ret != IOS_OK)
             continue;
 
-        /* Para VEN (XInput): resumir antes de GETDEVPARAMS/transferencias */
+        /* Resume before GETDEVPARAMS/transfers */
         ret = usb_hid_v5_suspend_resume(fd, dev_id, 1);
         if (ret != IOS_OK) {
-            usb_hid_v5_release(fd, dev_id);
-            continue;
-        }
-
-        if (only_vid && !usb_v5_is_x360_interface(fd, dev_id)) {
             usb_hid_v5_release(fd, dev_id);
             continue;
         }
@@ -643,7 +511,7 @@ static void handle_device_change_reply(int fd, areply *reply, u16 only_vid, u16 
          * cada interfaz HID como dispositivo separado: if#1 es teclado/ratón
          * y if#2 es el gamepad (report 0x04). Adjuntar ambas crea dos
          * input devices y por tanto dos Wiimotes falsos. */
-        if (fd != ven_host_fd && vid == 0x2345 &&
+        if (vid == 0x2345 &&
             ((pid == 0xe02f && iface_num != 2) || (pid == 0xe02e && iface_num != 0))) {
             usb_hid_v5_release(fd, dev_id);
             continue;
@@ -661,11 +529,8 @@ static void handle_device_change_reply(int fd, areply *reply, u16 only_vid, u16 
         queue_event(EGC_EVENT_DEVICE_ADDED, device);
     }
 
-    {
-        int qid = (fd == ven_host_fd) ? ven_queue_id : queue_id;
-        areply *msg = (fd == ven_host_fd) ? MESSAGE_VEN_ATTACHFINISH : MESSAGE_ATTACHFINISH;
-        ret = os_ioctl_async(fd, USBV5_IOCTL_ATTACHFINISH, NULL, 0, NULL, 0, qid, msg);
-    }
+    ret = os_ioctl_async(fd, USBV5_IOCTL_ATTACHFINISH, NULL, 0, NULL, 0, queue_id,
+                         MESSAGE_ATTACHFINISH);
     LOG_DEBUG("ioctl(ATTACHFINISH): %d\n", ret);
 }
 
@@ -707,7 +572,7 @@ static int usb_hid_worker(void *arg)
             continue;
 
         if (message == MESSAGE_DEVCHANGE) {
-            handle_device_change_reply(host_fd, message, 0, 0, device_change_devices);
+            handle_device_change_reply(host_fd, message, device_change_devices);
         } else if (message == MESSAGE_ATTACHFINISH) {
             ret =
                 os_ioctl_async(host_fd, USBV5_IOCTL_GETDEVICECHANGE, NULL, 0, device_change_devices,
@@ -757,86 +622,6 @@ static int usb_hid_worker(void *arg)
     return 0;
 }
 
-static int usb_ven_worker(void *arg)
-{
-    u32 ver[8] ATTRIBUTE_ALIGN(32);
-    ogc_device_t *device;
-    int ret;
-    int qid = (int)(intptr_t)arg;
-
-    LOG_DEBUG("usb_ven_worker thread started\n");
-
-    ret = os_open("/dev/usb/ven", 14);
-    if (ret < 0)
-        return ret;
-    ven_host_fd = ret;
-
-    ret = os_ioctl(ven_host_fd, USBV5_IOCTL_GETVERSION, NULL, 0, ver, sizeof(ver));
-    if (ret < 0)
-        return ret;
-    if (ver[0] != 0x50001)
-        return IOS_EINVAL;
-
-    ret = os_ioctl_async(ven_host_fd, USBV5_IOCTL_GETDEVICECHANGE, NULL, 0,
-                         ven_device_change_devices, sizeof(ven_device_change_devices), qid,
-                         MESSAGE_VEN_DEVCHANGE);
-
-    while (1) {
-        void *message;
-
-        ret = os_message_queue_receive(qid, &message, IOS_MESSAGE_BLOCK);
-        if (ret != IOS_OK)
-            continue;
-
-        if (message == MESSAGE_VEN_DEVCHANGE) {
-            handle_device_change_reply(ven_host_fd, message, 0x0E6F, 0x011F,
-                                       ven_device_change_devices);
-        } else if (message == MESSAGE_VEN_ATTACHFINISH) {
-            ret = os_ioctl_async(ven_host_fd, USBV5_IOCTL_GETDEVICECHANGE, NULL, 0,
-                                 ven_device_change_devices, sizeof(ven_device_change_devices),
-                                 qid, MESSAGE_VEN_DEVCHANGE);
-        } else if ((areply *)message >= &s_transfers[0].reply &&
-                   (areply *)message <= &s_transfers[ARRAY_SIZE(s_transfers) - 1].reply) {
-            for (int i = 0; i < ARRAY_SIZE(s_transfers); i++) {
-                ogc_transfer_t *transfer = &s_transfers[i];
-                if ((areply *)message == &transfer->reply) {
-                    ogc_device_t *device = ogc_device_from_input_device(transfer->t.device);
-                    if (device->usb.dev_id != 0 && transfer->callback) {
-                        if (transfer->reply.result >= 0) {
-                            transfer->t.length = transfer->reply.result;
-                            transfer->t.status = EGC_USB_TRANSFER_STATUS_COMPLETED;
-                            if ((transfer->t.endpoint & EGC_USB_ENDPOINT_IN) && transfer->t.data && transfer->t.length > 0)
-                                os_sync_before_read(transfer->t.data, transfer->t.length);
-                        } else {
-                            transfer->t.length = 0;
-                            transfer->t.status = EGC_USB_TRANSFER_STATUS_ERROR;
-                        }
-                        transfer->callback(&transfer->t);
-                    }
-                    transfer->t.status = EGC_USB_TRANSFER_STATUS_UNSET;
-                    transfer->t.device = NULL;
-                    break;
-                }
-            }
-        } else {
-            for (int i = 0; i < ARRAY_SIZE(s_devices); i++) {
-                device = &s_devices[i];
-                if (device->pub.connection == EGC_CONNECTION_DISCONNECTED)
-                    continue;
-                if (message == &device->timer_id) {
-                    bool keep = device->timer_callback(&device->pub);
-                    if (!keep) {
-                        os_destroy_timer(device->timer_id);
-                        device->timer_id = -1;
-                    }
-                }
-            }
-        }
-    }
-
-    return 0;
-}
-
 static int ogc_init(egc_event_cb event_handler)
 {
     int ret;
@@ -848,20 +633,11 @@ static int ogc_init(egc_event_cb event_handler)
         return ret;
     queue_id = ret;
 
-    ret = os_message_queue_create(ven_queue_data, ARRAY_SIZE(ven_queue_data));
-    if (ret < 0)
-        return ret;
-    ven_queue_id = ret;
-
-    /* Worker USB HID thread that receives and dispatches async events */
+    /* Worker USB HID thread that receives and dispatches async events.
+     * Note: /dev/usb/ven is intentionally NOT opened so we never contend with
+     * d2x USBS.app (base 58) which uses /dev/usb/ven for USB HDD reads. */
     ret = os_thread_create(usb_hid_worker, (void *)(intptr_t)queue_id, &worker_thread_stack[sizeof(worker_thread_stack)],
                            sizeof(worker_thread_stack), 0, 0);
-    if (ret < 0)
-        return ret;
-    os_thread_continue(ret);
-
-    ret = os_thread_create(usb_ven_worker, (void *)(intptr_t)ven_queue_id, &ven_worker_thread_stack[sizeof(ven_worker_thread_stack)],
-                           sizeof(ven_worker_thread_stack), 0, 0);
     if (ret < 0)
         return ret;
     os_thread_continue(ret);

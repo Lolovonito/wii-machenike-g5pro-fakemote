@@ -246,7 +246,7 @@
 			<content id="0x1c" module="DIPP" tmdmoduleid="-1"/>
 			<content id="0x1d" module="ES" tmdmoduleid="-1"/>
 			<content id="0x1e" module="FFSP" tmdmoduleid="-1"/>
-					<content id="0x1e" module="FAKEMOTE" tmdmoduleid="-1"/>
+			<content id="0x1f" module="FAKEMOTE" tmdmoduleid="-1"/>
 		</base>
 		<base ios="57" version="5918" contentscount="26" modulescount="7">
 			<content id="0x18" patchscount="7">

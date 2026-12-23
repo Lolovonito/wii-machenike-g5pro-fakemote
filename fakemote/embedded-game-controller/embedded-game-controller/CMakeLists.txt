@@ -22,7 +22,6 @@ add_library(embedded-game-controller STATIC
     usb_drivers/dragonrise.c
     usb_drivers/machenike_g5pro.c
     usb_drivers/switch_pro.c
-    usb_drivers/rock_candy_360.c
     usb_drivers/sony_ds3.c
     usb_drivers/sony_ds4.c
 )
